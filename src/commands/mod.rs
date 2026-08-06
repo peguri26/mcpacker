@@ -1,6 +1,8 @@
 mod add;
+mod backup;
 mod cache;
 mod config;
+mod doctor;
 mod init;
 mod install;
 mod java;
@@ -11,6 +13,7 @@ mod remove;
 mod run;
 mod sync;
 mod update;
+mod verify;
 
 use anyhow::{bail, Result};
 
@@ -37,7 +40,7 @@ pub async fn run(cli: Cli) -> Result<()> {
         },
         Command::Cache { command } => match command {
             CacheCommand::Dir => cache::dir().await,
-            CacheCommand::Prune => bail!("mcv cache prune 尚未实现（M4）"),
+            CacheCommand::Prune => cache::prune().await,
         },
         Command::Config { command } => match command {
             ConfigCommand::Get { key } => config::get(&key).await,
@@ -58,9 +61,9 @@ pub async fn run(cli: Cli) -> Result<()> {
             target,
             all,
         } => update::run(check, target.as_deref(), all).await,
-        Command::Verify { .. } => bail!("mcv verify 尚未实现（M4）"),
-        Command::Doctor => bail!("mcv doctor 尚未实现（M4）"),
-        Command::Backup { .. } => bail!("mcv backup 尚未实现（M4）"),
+        Command::Verify { fix } => verify::run(fix).await,
+        Command::Doctor => doctor::run(cli.json).await,
+        Command::Backup { output } => backup::run(output.as_deref()).await,
     }
 }
 
