@@ -1,0 +1,248 @@
+use std::collections::BTreeMap;
+
+use anyhow::Result;
+use serde::Deserialize;
+
+/// version_manifest_v2.json
+#[derive(Deserialize)]
+pub struct VersionManifest {
+    pub latest: Latest,
+    pub versions: Vec<ManifestVersion>,
+}
+
+#[derive(Deserialize)]
+pub struct Latest {
+    pub release: String,
+    pub snapshot: String,
+}
+
+#[derive(Deserialize, Clone)]
+pub struct ManifestVersion {
+    pub id: String,
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub url: String,
+    pub sha1: String,
+    pub time: String,
+    #[serde(rename = "releaseTime")]
+    pub release_time: String,
+}
+
+/// 单个版本的 version.json（补丁链中的一层）
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VersionJson {
+    pub id: String,
+    #[serde(default)]
+    pub inherits_from: Option<String>,
+    #[serde(default)]
+    pub main_class: Option<String>,
+    #[serde(default)]
+    pub arguments: Arguments,
+    #[serde(default)]
+    pub asset_index: Option<AssetIndexInfo>,
+    #[serde(default)]
+    pub assets: Option<String>,
+    #[serde(default)]
+    pub java_version: Option<JavaVersion>,
+    #[serde(default)]
+    pub libraries: Vec<Library>,
+    #[serde(default)]
+    pub downloads: Downloads,
+    #[serde(default)]
+    pub logging: Option<Logging>,
+    #[serde(rename = "type", default)]
+    pub kind: String,
+    #[serde(default)]
+    pub minimum_launcher_version: Option<i32>,
+}
+
+#[derive(Deserialize, Default)]
+pub struct Arguments {
+    #[serde(default)]
+    pub game: Vec<ArgumentValue>,
+    #[serde(default)]
+    pub jvm: Vec<ArgumentValue>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+pub enum ArgumentValue {
+    Plain(String),
+    Ruled {
+        rules: Vec<Rule>,
+        value: RuleValue,
+    },
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+pub enum RuleValue {
+    One(String),
+    Many(Vec<String>),
+}
+
+impl RuleValue {
+    pub fn as_vec(&self) -> Vec<&str> {
+        match self {
+            RuleValue::One(s) => vec![s.as_str()],
+            RuleValue::Many(v) => v.iter().map(|s| s.as_str()).collect(),
+        }
+    }
+}
+
+#[derive(Deserialize, Clone)]
+pub struct Rule {
+    pub action: String,
+    #[serde(default)]
+    pub os: Option<OsRule>,
+    #[serde(default)]
+    pub features: Option<serde_json::Value>,
+}
+
+#[derive(Deserialize, Clone)]
+pub struct OsRule {
+    pub name: Option<String>,
+    pub arch: Option<String>,
+    pub version: Option<String>,
+}
+
+#[derive(Deserialize, Clone)]
+pub struct Library {
+    pub name: String,
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub downloads: Option<LibraryDownloads>,
+    #[serde(default)]
+    pub rules: Option<Vec<Rule>>,
+    #[serde(default)]
+    pub extract: Option<Extract>,
+    #[serde(default)]
+    pub natives: Option<BTreeMap<String, String>>,
+}
+
+#[derive(Deserialize, Clone)]
+pub struct LibraryDownloads {
+    #[serde(default)]
+    pub artifact: Option<Artifact>,
+    #[serde(default)]
+    pub classifiers: Option<BTreeMap<String, Artifact>>,
+}
+
+#[derive(Deserialize, Clone)]
+pub struct Artifact {
+    pub url: String,
+    pub sha1: String,
+    pub size: i64,
+    #[serde(default)]
+    pub path: Option<String>,
+}
+
+#[derive(Deserialize, Clone)]
+pub struct Extract {
+    #[serde(default)]
+    pub exclude: Vec<String>,
+}
+
+#[derive(Deserialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct AssetIndexInfo {
+    pub id: String,
+    pub url: String,
+    pub sha1: String,
+    pub size: i64,
+    #[serde(default)]
+    pub total_size: Option<i64>,
+}
+
+#[derive(Deserialize, Default)]
+pub struct Downloads {
+    #[serde(default)]
+    pub client: Option<Artifact>,
+    #[serde(default)]
+    pub server: Option<Artifact>,
+}
+
+#[derive(Deserialize, Clone)]
+pub struct Logging {
+    pub client: LoggingConfig,
+}
+
+#[derive(Deserialize, Clone)]
+pub struct LoggingConfig {
+    pub argument: String,
+    pub file: Artifact,
+}
+
+#[derive(Deserialize, Clone)]
+pub struct JavaVersion {
+    pub component: String,
+    #[serde(rename = "majorVersion")]
+    pub major_version: i32,
+}
+
+/// 解析 Maven 坐标 `group:artifact:version` 或 `group:artifact:version:classifier`
+pub fn parse_coord(name: &str) -> (String, String, String, Option<String>) {
+    let parts: Vec<&str> = name.split(':').collect();
+    match parts.len() {
+        3 => (parts[0].into(), parts[1].into(), parts[2].into(), None),
+        4 => (parts[0].into(), parts[1].into(), parts[2].into(), Some(parts[3].into())),
+        _ => (name.into(), String::new(), String::new(), None),
+    }
+}
+
+/// library 实际下载目标（优先 downloads.artifact.path，否则按坐标拼）
+pub fn artifact_path(lib: &Library) -> String {
+    if let Some(d) = &lib.downloads
+        && let Some(a) = &d.artifact
+            && let Some(p) = &a.path {
+                return p.clone();
+            }
+    let (group, artifact, version, classifier) = parse_coord(&lib.name);
+    let file = match classifier {
+        Some(c) => format!("{artifact}-{version}-{c}.jar"),
+        None => format!("{artifact}-{version}.jar"),
+    };
+    format!("{}/{}/{}/{}", group.replace('.', "/"), artifact, version, file)
+}
+
+/// 解析版本参数（精确 / latest-release / latest-snapshot / 范围如 26.x），可选类型过滤
+pub fn resolve_version<'a>(
+    manifest: &'a VersionManifest,
+    arg: &str,
+    type_filter: Option<&str>,
+) -> Result<&'a ManifestVersion> {
+    let matches_type = |v: &ManifestVersion| type_filter.is_none_or(|t| v.kind == t);
+    let find = |id: &str| manifest.versions.iter().find(|v| v.id == id && matches_type(v));
+
+    let v = match arg {
+        "latest-release" => find(&manifest.latest.release),
+        "latest-snapshot" => find(&manifest.latest.snapshot),
+        _ if arg.ends_with(".x") => {
+            let prefix = &arg[..arg.len() - 2];
+            manifest
+                .versions
+                .iter()
+                .filter(|v| v.id.starts_with(prefix) && matches_type(v))
+                .max_by(|a, b| a.release_time.cmp(&b.release_time))
+        }
+        _ => find(arg),
+    };
+    v.ok_or_else(|| anyhow::anyhow!("找不到版本: {arg}"))
+}
+
+/// classifier 的相对路径（g/a/v/a-v-<classifier>.jar）
+pub fn classifier_path(rel_coord: &str, classifier: &str) -> String {
+    let (group, artifact, version, _) = parse_coord(rel_coord);
+    format!(
+        "{}/{}/{}/{}-{}-{}.jar",
+        group.replace('.', "/"),
+        artifact,
+        version,
+        artifact,
+        version,
+        classifier
+    )
+}
+
