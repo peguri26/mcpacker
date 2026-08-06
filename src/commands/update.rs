@@ -2,7 +2,7 @@ use anyhow::{Context, Result};
 
 use crate::core::config::Config;
 use crate::core::instance::Instance;
-use crate::core::lock::Lock;
+use crate::core::lock::{Lock, LockedMod};
 use crate::net::download::Downloader;
 
 /// 检查 / 执行升级（M3：mod 升级；整合包升级走 mcv update --target modpack）
@@ -57,12 +57,59 @@ pub async fn run(check: bool, target: Option<&str>, all: bool) -> Result<()> {
         return Ok(());
     }
 
-    // 执行升级：重新 lock（范围仍为 *）
-    let lock_count = lock.mods.len();
-    let lock = Lock::load_or_new(&dir)?;
-    let _ = lock_count;
-    let _ = lock;
-    anyhow::bail!("升级执行暂未实现，先 mcv lock 重新解析")
+    // 执行升级：按声明范围重新解析，下载新版替换旧文件，更新 lock（旧 lock 备份）
+    let old_mods = lock.mods.clone();
+    // 本地文件条目（无下载源）不随声明重建，保留
+    let local_mods: Vec<LockedMod> = old_mods
+        .iter()
+        .filter(|m| m.url.is_empty())
+        .cloned()
+        .collect();
+    let bak = dir.join("mcv.lock.bak");
+    if lock.mods.iter().any(|m| m.declared) {
+        std::fs::copy(dir.join("mcv.lock"), &bak).ok();
+        println!("已备份旧 lock → mcv.lock.bak");
+    }
+
+    let mut new_lock = Lock::load_or_new(&dir)?;
+    new_lock.minecraft = lock.minecraft.clone();
+    new_lock.mods.clear();
+    let mut changed = 0usize;
+    for (slug, range) in &inst.dependencies {
+        let resolved = crate::mc::modrinth::resolve(&dl, slug, &loader, &mc_version, range).await?;
+        let mut declared = resolved.declared.clone();
+        declared.declared = true;
+        let old = old_mods.iter().find(|m| m.slug.as_str() == slug);
+        if old.map(|m| m.version_id.as_str()) != Some(declared.version_id.as_str()) {
+            changed += 1;
+            println!(
+                "升级 {}: {} → {}",
+                declared.name,
+                old.map(|m| m.version_id.as_str()).unwrap_or("新装"),
+                declared.version_id
+            );
+            // 删旧文件 + 下载新版
+            if let Some(o) = old {
+                let of = dir.join(&o.path).join(&o.filename);
+                if of.exists() {
+                    std::fs::remove_file(&of)?;
+                }
+            }
+            let dest = dir.join(&declared.path).join(&declared.filename);
+            dl.download_to(&declared.url, &dest, Some(&declared.sha1))
+                .await?;
+        }
+        new_lock.mods.push(declared);
+        new_lock.mods.extend(resolved.transitive);
+    }
+    new_lock.mods.extend(local_mods);
+    if changed == 0 {
+        println!("全部 mod 已是最新");
+        return Ok(());
+    }
+    new_lock.save(&dir)?;
+    println!("已升级 {changed} 个 mod");
+    Ok(())
 }
 
 /// 整合包更新检查：Modrinth 源按名称搜索项目对比版本；CurseForge 源提示手动

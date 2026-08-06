@@ -193,7 +193,7 @@ async fn install_curseforge(dl: &Downloader, dir: &Path, zip_path: &Path) -> Res
             .rsplit('/')
             .next()
             .filter(|s| s.ends_with(".jar"))
-            .map(|s| s.to_string())
+            .map(percent_decode)
             .unwrap_or_else(|| format!("{}-{}.jar", f.project_id, f.file_id));
         let dest = dir.join("mods").join(filename);
         jobs.push(Job {
@@ -225,11 +225,12 @@ async fn curseforge_download_url(
     project_id: i64,
     file_id: i64,
 ) -> Result<String> {
-    let path = format!("/v1/mods/{project_id}/files/{file_id}/download-url");
     if !cfg.curseforge_key.is_empty() {
         let resp = dl
             .client
-            .get(format!("https://api.curseforge.com{path}"))
+            .get(format!(
+                "https://api.curseforge.com/v1/mods/{project_id}/files/{file_id}/download-url"
+            ))
             .header("x-api-key", &cfg.curseforge_key)
             .send()
             .await?
@@ -240,22 +241,47 @@ async fn curseforge_download_url(
             .map(|s| s.to_string())
             .context("CurseForge API 响应缺少 data");
     }
-    let proxy = cfg
+    let api_base = cfg
         .proxy
         .first()
         .cloned()
         .unwrap_or_else(|| CURSEFORGE_PROXY.to_string());
+    // 文件直链前缀：API 代理去掉 /curseforge 后缀（edge.forgecdn.net → 代理根）
+    let cdn_base = api_base.trim_end_matches("/curseforge").to_string();
+    // 文件信息端点（代理支持）→ downloadUrl → 换 CDN 前缀
     let resp = dl
         .client
-        .get(format!("{proxy}{path}"))
+        .get(format!("{api_base}/v1/mods/{project_id}/files/{file_id}"))
         .send()
         .await?
         .error_for_status()?;
     let json: serde_json::Value = resp.json().await?;
-    json["data"]
+    let url = json["data"]["downloadUrl"]
         .as_str()
-        .map(|s| s.to_string())
-        .context("CurseForge 代理响应缺少 data")
+        .context("CurseForge 代理响应缺少 downloadUrl")?;
+    if let Some(rest) = url.strip_prefix("https://edge.forgecdn.net") {
+        return Ok(format!("{cdn_base}{rest}"));
+    }
+    Ok(url.to_string())
+}
+
+/// 简单 percent 解码（文件名里的 %2b 等）
+fn percent_decode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
+                out.push(v as char);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i] as char);
+        i += 1;
+    }
+    out
 }
 
 /// 解压 zip 内 <prefix>/ 下所有文件到目标目录

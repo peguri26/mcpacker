@@ -2,7 +2,7 @@ use anyhow::Result;
 
 use crate::core::config::Config;
 use crate::core::instance::Instance;
-use crate::core::lock::Lock;
+use crate::core::lock::{Lock, LockedMod};
 use crate::mc::modrinth;
 use crate::net::download::Downloader;
 
@@ -22,6 +22,13 @@ pub async fn run(update: Option<&str>) -> Result<()> {
     let loader = inst.instance.loader.clone();
 
     let mut lock = Lock::load_or_new(&dir)?;
+    // 本地文件条目（无下载源）不随声明重建，保留
+    let local_mods: Vec<LockedMod> = lock
+        .mods
+        .iter()
+        .filter(|m| m.url.is_empty())
+        .cloned()
+        .collect();
     lock.minecraft.id = mc_version.clone();
     lock.minecraft.sha1 = vanilla
         .downloads
@@ -41,6 +48,7 @@ pub async fn run(update: Option<&str>) -> Result<()> {
         lock.mods.push(declared);
         lock.mods.extend(resolved.transitive);
     }
+    lock.mods.extend(local_mods);
 
     lock.save(&dir)?;
     println!("已锁定 {} 个 mod", lock.mods.len());

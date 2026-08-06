@@ -58,9 +58,15 @@ pub async fn run(target: String, r#type: Option<&str>, no_deps: bool, no_save: b
         crate::commands::install::ensure_version(&dl, &inst.instance.minecraft, None).await?;
     let mc_version = vanilla.id.clone();
     let version_range = "*"; // 默认最新，精确锁定靠 lock
+    // 资源包/光影的 loader 是 iris/optifine 等，不按实例加载器过滤
+    let resolve_loader = match r#type {
+        Some("shader") | Some("resourcepack") => "none",
+        _ => &loader,
+    };
 
-    println!("解析 {target}（mc={mc_version}，loader={loader}）...");
-    let resolved = modrinth::resolve(&dl, &target, &loader, &mc_version, version_range).await?;
+    println!("解析 {target}（mc={mc_version}，loader={resolve_loader}）...");
+    let resolved =
+        modrinth::resolve(&dl, &target, resolve_loader, &mc_version, version_range).await?;
 
     // 下载全部（声明 + 传递）
     let mut all = vec![resolved.declared.clone()];

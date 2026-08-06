@@ -127,7 +127,13 @@ async fn resolve_single(
 ) -> Result<(LockedMod, Vec<Dependency>)> {
     let project = get_project(dl, slug).await?;
     let versions = get_versions(dl, &project.id).await?;
-    let version = pick_version(&versions, loader, mc_version, version_range)?;
+    let version = pick_version(
+        &versions,
+        loader,
+        mc_version,
+        version_range,
+        &project.project_type,
+    )?;
     let file = version
         .files
         .iter()
@@ -200,18 +206,22 @@ async fn get_versions(dl: &Downloader, project_id: &str) -> Result<Vec<Version>>
     Ok(versions)
 }
 
-/// 按加载器 + 游戏版本过滤，再按范围匹配；优先 release 类型（没有才 beta/alpha）
+/// 按加载器 + 游戏版本过滤，再按范围匹配；优先 release 类型（没有才 beta/alpha）。
+/// 只有 mod 类型按实例加载器过滤（shader/resourcepack 的 loader 是 iris 等）
 fn pick_version<'a>(
     versions: &'a [Version],
     loader: &str,
     mc_version: &str,
     version_range: &str,
+    project_type: &str,
 ) -> Result<&'a Version> {
     let matched: Vec<&Version> = versions
         .iter()
         .filter(|v| {
             v.game_versions.iter().any(|g| g == mc_version)
-                && (loader == "none" || v.loaders.iter().any(|l| l == loader))
+                && (project_type != "mod"
+                    || loader == "none"
+                    || v.loaders.iter().any(|l| l == loader))
         })
         .filter(|v| range_matches(&v.version_number, version_range))
         .collect();
@@ -241,7 +251,7 @@ pub async fn latest_matching(
 ) -> Result<String> {
     let project = get_project(dl, slug).await?;
     let versions = get_versions(dl, &project.id).await?;
-    let v = pick_version(&versions, loader, mc_version, "*")?;
+    let v = pick_version(&versions, loader, mc_version, "*", &project.project_type)?;
     Ok(v.id.clone())
 }
 
