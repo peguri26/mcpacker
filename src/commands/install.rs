@@ -9,6 +9,22 @@ use crate::net::download::{Downloader, Job};
 const MANIFEST_URL: &str = "https://piston-meta.mojang.com/mc/game/version_manifest_v2.json";
 
 pub async fn run(version: String, r#type: Option<&str>) -> Result<()> {
+    // 整合包安装：本地 .mrpack/.zip 文件或 URL
+    let is_pack = version.ends_with(".mrpack")
+        || version.ends_with(".zip")
+        || version.starts_with("http");
+    if is_pack {
+        let cfg = crate::core::config::Config::load()?;
+        let dl = Downloader::new(&cfg);
+        let dir = std::env::current_dir()?;
+        if version.starts_with("http") {
+            let tmp = std::env::temp_dir().join("mcv-pack-download");
+            dl.download_to(&version, &tmp, None).await?;
+            return crate::mc::modpack::install_zip(&dl, &dir, &tmp).await;
+        }
+        return crate::mc::modpack::install_zip(&dl, &dir, std::path::Path::new(&version)).await;
+    }
+
     let cfg = crate::core::config::Config::load()?;
     let dl = Downloader::new(&cfg);
     println!("获取版本清单...");

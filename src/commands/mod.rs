@@ -1,11 +1,16 @@
+mod add;
 mod cache;
 mod config;
 mod init;
 mod install;
 mod java;
 mod list;
+mod lock;
 mod login;
+mod remove;
 mod run;
+mod sync;
+mod update;
 
 use anyhow::{bail, Result};
 
@@ -39,11 +44,20 @@ pub async fn run(cli: Cli) -> Result<()> {
             ConfigCommand::Set { key, value } => config::set(&key, &value).await,
             ConfigCommand::List => config::list(cli.json).await,
         },
-        Command::Add { .. } => bail!("mcv add 尚未实现（M3）"),
-        Command::Remove { .. } => bail!("mcv remove 尚未实现（M3）"),
-        Command::Lock { .. } => bail!("mcv lock 尚未实现（M3）"),
-        Command::Sync => bail!("mcv sync 尚未实现（M3）"),
-        Command::Update { .. } => bail!("mcv update 尚未实现（M3）"),
+        Command::Add {
+            target,
+            r#type,
+            no_deps,
+            no_save,
+        } => add::run(target, r#type.as_deref(), no_deps, no_save).await,
+        Command::Remove { target } => remove::run(&target).await,
+        Command::Lock { update } => lock::run(update.as_deref()).await,
+        Command::Sync => sync::run().await,
+        Command::Update {
+            check,
+            target,
+            all,
+        } => update::run(check, target.as_deref(), all).await,
         Command::Verify { .. } => bail!("mcv verify 尚未实现（M4）"),
         Command::Doctor => bail!("mcv doctor 尚未实现（M4）"),
         Command::Backup { .. } => bail!("mcv backup 尚未实现（M4）"),

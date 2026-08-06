@@ -13,6 +13,16 @@ pub struct Instance {
     pub dependencies: BTreeMap<String, String>,
     #[serde(default)]
     pub launch: LaunchSection,
+    /// 整合包来源信息（mcv update --target modpack 用）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modpack: Option<ModpackSection>,
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+pub struct ModpackSection {
+    pub source: String,
+    pub name: String,
+    pub version: String,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -83,6 +93,7 @@ impl Instance {
             },
             dependencies: BTreeMap::new(),
             launch: LaunchSection::default(),
+            modpack: None,
         }
     }
 }
