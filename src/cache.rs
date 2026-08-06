@@ -13,14 +13,16 @@ pub fn version_jar_path(id: &str) -> PathBuf {
 }
 
 /// cache/libraries/<rel_path 目录>/<sha1前12>/<filename>
-/// 坐标分桶 + 内容哈希兜底：同坐标不同内容自动分两条记录
+/// 坐标分桶 + 内容哈希兜底：同坐标不同内容自动分两条记录；sha1 为空 = 本地生成文件（标准路径）
 pub fn library_path(rel: &str, sha1: &str) -> PathBuf {
     let file = rel.rsplit('/').next().unwrap_or("lib.jar").to_string();
     let dir = rel.trim_end_matches(&file).trim_end_matches('/');
-    paths::libraries_dir()
-        .join(dir)
-        .join(&sha1[..12.min(sha1.len())])
-        .join(file)
+    let base = paths::libraries_dir().join(dir);
+    if sha1.is_empty() {
+        base.join(file)
+    } else {
+        base.join(&sha1[..12.min(sha1.len())]).join(file)
+    }
 }
 
 /// 资源对象路径：一律 assets/objects/<hash前2>/<hash>

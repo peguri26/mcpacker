@@ -24,6 +24,8 @@ pub struct AuthInfo {
 
 pub struct Merged {
     pub version_id: String,
+    /// 继承链底层（vanilla）的版本 id，client jar 所在层
+    pub client_jar_id: String,
     pub kind: String,
     pub main_class: Option<String>,
     pub game_args: Vec<String>,
@@ -31,7 +33,7 @@ pub struct Merged {
     pub libraries: Vec<Library>,
     /// 需要解压的 natives：(库, 老格式 classifier key；None = 新格式独立条目)
     pub native_jars: Vec<(Library, Option<String>)>,
-    pub asset_index: AssetIndexInfo,
+    pub asset_index: Option<AssetIndexInfo>,
     pub logging: Option<LoggingConfig>,
     pub java_version: Option<JavaVersion>,
 }
@@ -59,16 +61,17 @@ pub fn load_chain(root_id: &str) -> Result<Vec<VersionJson>> {
 pub fn merge(chain: &[VersionJson]) -> Result<Merged> {
     let mut merged = Merged {
         version_id: chain[0].id.clone(),
+        client_jar_id: chain
+            .last()
+            .map(|v| v.id.clone())
+            .unwrap_or_else(|| chain[0].id.clone()),
         kind: chain[0].kind.clone(),
         main_class: None,
         game_args: Vec::new(),
         jvm_args: Vec::new(),
         libraries: Vec::new(),
         native_jars: Vec::new(),
-        asset_index: chain[0]
-            .asset_index
-            .clone()
-            .context("版本 JSON 缺少 assetIndex")?,
+        asset_index: None,
         logging: None,
         java_version: None,
     };
@@ -83,6 +86,9 @@ pub fn merge(chain: &[VersionJson]) -> Result<Merged> {
         }
         if merged.logging.is_none() {
             merged.logging = vj.logging.clone().map(|l| l.client);
+        }
+        if merged.asset_index.is_none() {
+            merged.asset_index = vj.asset_index.clone();
         }
         for a in &vj.arguments.game {
             if let Some(s) = filter_arg(a) {
@@ -213,7 +219,8 @@ fn extract_jar(jar: &Path, dest: &Path, exclude: Option<&[String]>) -> Result<()
     Ok(())
 }
 
-/// classpath：全部库 artifact jar + client jar
+/// classpath：全部库 artifact jar + client jar（末尾）
+/// （NeoForge 的 patched/universal jar 不在 classpath，由 FML 从 libraryDirectory 加载）
 fn classpath(merged: &Merged) -> Result<String> {
     let mut entries: Vec<PathBuf> = Vec::new();
     for lib in &merged.libraries {
@@ -226,7 +233,7 @@ fn classpath(merged: &Merged) -> Result<String> {
             entries.push(p);
         }
     }
-    let client = cache::version_jar_path(&merged.version_id);
+    let client = cache::version_jar_path(&merged.client_jar_id);
     if !client.exists() {
         bail!("客户端 jar 缺失: {}（运行 mcv install 修复）", client.display());
     }
@@ -274,6 +281,7 @@ pub async fn launch(
     let java_major = merged.java_version.as_ref().map(|j| j.major_version).unwrap_or(8);
     let java = crate::java::resolve_java(java_major)?;
     let cp = classpath(merged)?;
+    let asset_index = merged.asset_index.clone().context("版本链缺少 assetIndex")?;
 
     // logging 文件（版本 JSON 声明，缺失则下载；失败不阻断启动）
     let mut vars = BTreeMap::new();
@@ -289,10 +297,7 @@ pub async fn launch(
     }
     vars.insert("library_directory", paths::libraries_dir().display().to_string());
     vars.insert("assets_root", paths::assets_dir().display().to_string());
-    vars.insert(
-        "assets_index_name",
-        merged.asset_index.id.clone(),
-    );
+    vars.insert("assets_index_name", asset_index.id.clone());
     vars.insert("game_directory", dir.display().to_string());
     vars.insert("version_name", merged.version_id.clone());
     vars.insert("natives_directory", natives.display().to_string());
@@ -340,7 +345,7 @@ pub async fn launch(
         cmd.arg("--assetsDir").arg(paths::assets_dir());
     }
     if !has_arg("--assetIndex") {
-        cmd.arg("--assetIndex").arg(&merged.asset_index.id);
+        cmd.arg("--assetIndex").arg(&asset_index.id);
     }
     if !has_arg("--version") {
         cmd.arg("--version").arg(&merged.version_id);

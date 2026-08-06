@@ -1,22 +1,22 @@
 use std::collections::BTreeMap;
 
 use anyhow::Result;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 /// version_manifest_v2.json
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 pub struct VersionManifest {
     pub latest: Latest,
     pub versions: Vec<ManifestVersion>,
 }
 
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 pub struct Latest {
     pub release: String,
     pub snapshot: String,
 }
 
-#[derive(Deserialize, Clone)]
+#[derive(Serialize, Deserialize, Clone)]
 pub struct ManifestVersion {
     pub id: String,
     #[serde(rename = "type")]
@@ -29,7 +29,7 @@ pub struct ManifestVersion {
 }
 
 /// 单个版本的 version.json（补丁链中的一层）
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VersionJson {
     pub id: String,
@@ -57,7 +57,7 @@ pub struct VersionJson {
     pub minimum_launcher_version: Option<i32>,
 }
 
-#[derive(Deserialize, Default)]
+#[derive(Serialize, Deserialize, Default)]
 pub struct Arguments {
     #[serde(default)]
     pub game: Vec<ArgumentValue>,
@@ -65,7 +65,7 @@ pub struct Arguments {
     pub jvm: Vec<ArgumentValue>,
 }
 
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum ArgumentValue {
     Plain(String),
@@ -75,7 +75,7 @@ pub enum ArgumentValue {
     },
 }
 
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum RuleValue {
     One(String),
@@ -91,7 +91,7 @@ impl RuleValue {
     }
 }
 
-#[derive(Deserialize, Clone)]
+#[derive(Serialize, Deserialize, Clone)]
 pub struct Rule {
     pub action: String,
     #[serde(default)]
@@ -100,14 +100,14 @@ pub struct Rule {
     pub features: Option<serde_json::Value>,
 }
 
-#[derive(Deserialize, Clone)]
+#[derive(Serialize, Deserialize, Clone)]
 pub struct OsRule {
     pub name: Option<String>,
     pub arch: Option<String>,
     pub version: Option<String>,
 }
 
-#[derive(Deserialize, Clone)]
+#[derive(Serialize, Deserialize, Clone)]
 pub struct Library {
     pub name: String,
     #[serde(default)]
@@ -122,7 +122,7 @@ pub struct Library {
     pub natives: Option<BTreeMap<String, String>>,
 }
 
-#[derive(Deserialize, Clone)]
+#[derive(Serialize, Deserialize, Clone)]
 pub struct LibraryDownloads {
     #[serde(default)]
     pub artifact: Option<Artifact>,
@@ -130,7 +130,7 @@ pub struct LibraryDownloads {
     pub classifiers: Option<BTreeMap<String, Artifact>>,
 }
 
-#[derive(Deserialize, Clone)]
+#[derive(Serialize, Deserialize, Clone)]
 pub struct Artifact {
     pub url: String,
     pub sha1: String,
@@ -139,13 +139,13 @@ pub struct Artifact {
     pub path: Option<String>,
 }
 
-#[derive(Deserialize, Clone)]
+#[derive(Serialize, Deserialize, Clone)]
 pub struct Extract {
     #[serde(default)]
     pub exclude: Vec<String>,
 }
 
-#[derive(Deserialize, Clone)]
+#[derive(Serialize, Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct AssetIndexInfo {
     pub id: String,
@@ -156,7 +156,7 @@ pub struct AssetIndexInfo {
     pub total_size: Option<i64>,
 }
 
-#[derive(Deserialize, Default)]
+#[derive(Serialize, Deserialize, Default)]
 pub struct Downloads {
     #[serde(default)]
     pub client: Option<Artifact>,
@@ -164,18 +164,18 @@ pub struct Downloads {
     pub server: Option<Artifact>,
 }
 
-#[derive(Deserialize, Clone)]
+#[derive(Serialize, Deserialize, Clone)]
 pub struct Logging {
     pub client: LoggingConfig,
 }
 
-#[derive(Deserialize, Clone)]
+#[derive(Serialize, Deserialize, Clone)]
 pub struct LoggingConfig {
     pub argument: String,
     pub file: Artifact,
 }
 
-#[derive(Deserialize, Clone)]
+#[derive(Serialize, Deserialize, Clone)]
 pub struct JavaVersion {
     pub component: String,
     #[serde(rename = "majorVersion")]
@@ -192,19 +192,25 @@ pub fn parse_coord(name: &str) -> (String, String, String, Option<String>) {
     }
 }
 
-/// library 实际下载目标（优先 downloads.artifact.path，否则按坐标拼）
-pub fn artifact_path(lib: &Library) -> String {
-    if let Some(d) = &lib.downloads
-        && let Some(a) = &d.artifact
-            && let Some(p) = &a.path {
-                return p.clone();
-            }
-    let (group, artifact, version, classifier) = parse_coord(&lib.name);
+/// 坐标 → maven 相对路径（g:a:v → g/a/v/a-v.jar）
+pub fn maven_path(name: &str) -> String {
+    let (group, artifact, version, classifier) = parse_coord(name);
     let file = match classifier {
         Some(c) => format!("{artifact}-{version}-{c}.jar"),
         None => format!("{artifact}-{version}.jar"),
     };
     format!("{}/{}/{}/{}", group.replace('.', "/"), artifact, version, file)
+}
+
+/// library 实际下载目标（优先 downloads.artifact.path，否则按坐标拼）
+pub fn artifact_path(lib: &Library) -> String {
+    if let Some(d) = &lib.downloads
+        && let Some(a) = &d.artifact
+        && let Some(p) = &a.path
+    {
+        return p.clone();
+    }
+    maven_path(&lib.name)
 }
 
 /// 解析版本参数（精确 / latest-release / latest-snapshot / 范围如 26.x），可选类型过滤

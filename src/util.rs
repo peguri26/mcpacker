@@ -3,7 +3,7 @@ use std::path::Path;
 use anyhow::{Context, Result};
 
 use sha1::Digest;
-use sha2::{Digest as _, Sha256};
+use sha2::Sha256;
 
 /// 计算文件 sha1（hex 小写）
 pub fn sha1_hex(data: &[u8]) -> String {

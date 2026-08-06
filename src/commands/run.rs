@@ -1,4 +1,4 @@
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 
 use crate::auth;
 use crate::core::config::Config;
@@ -16,27 +16,37 @@ pub async fn run(offline: bool, account: Option<&str>, username: Option<&str>) -
     }
     let dir = std::env::current_dir()?;
     let inst = Instance::load(&dir)?;
-    if inst.instance.loader != "none" {
-        bail!(
-            "加载器 {} 尚未支持（M2 实现）",
-            inst.instance.loader
-        );
-    }
 
     let cfg = Config::load()?;
     let dl = Downloader::new(&cfg);
 
-    // 1. 确保版本已安装（幂等，缺失自动下载）
-    let vj = crate::commands::install::ensure_version(&dl, &inst.instance.minecraft, None).await?;
+    // 1. 确保 vanilla 版本已安装（幂等），得到具体版本 id
+    let vanilla = crate::commands::install::ensure_version(&dl, &inst.instance.minecraft, None).await?;
 
-    // 2. 写 lock（M1 最小化：游戏版本 + client jar sha1）
-    let client_sha1 = vj
+    // 1b. 加载器（M2）：fabric / neoforge，幂等；root id = 补丁版本 id
+    let root_id = match inst.instance.loader.as_str() {
+        "none" => vanilla.id.clone(),
+        "fabric" => {
+            crate::mc::fabric::ensure_installed(&dl, &vanilla.id, inst.instance.loader_version.as_deref())
+                .await?
+                .id
+        }
+        "neoforge" => {
+            crate::mc::neoforge::ensure_installed(&dl, &vanilla.id, inst.instance.loader_version.as_deref())
+                .await?
+                .id
+        }
+        other => bail!("未知加载器: {other}"),
+    };
+
+    // 2. 写 lock（游戏版本 + client jar sha1）
+    let client_sha1 = vanilla
         .downloads
         .client
         .as_ref()
         .map(|c| c.sha1.clone())
         .unwrap_or_default();
-    Lock::new(&vj.id, &client_sha1).save(&dir)?;
+    Lock::new(&root_id, &client_sha1).save(&dir)?;
 
     // 3. 账号（离线 / 微软，过期自动刷新）
     let auth_info = if offline {
@@ -57,22 +67,21 @@ pub async fn run(offline: bool, account: Option<&str>, username: Option<&str>) -
         }
     };
 
-    // 4. 游戏资源（按索引补齐缺失）
-    if let Some(ai) = &vj.asset_index {
-        let index_path = paths::assets_indexes_dir().join(format!("{}.json", ai.id));
-        if !index_path.exists() {
-            bail!(
-                "资源索引缺失: {}（运行 mcv install {}）",
-                index_path.display(),
-                vj.id
-            );
-        }
-        assets::ensure_assets(&dl, &index_path, &ai.id).await?;
-    }
-
-    // 5. 继承链合并 + 启动
-    let chain = launch::load_chain(&vj.id)?;
+    // 4. 继承链合并 + 游戏资源补齐
+    let chain = launch::load_chain(&root_id)?;
     let merged = launch::merge(&chain)?;
+    let asset_index = merged.asset_index.clone().context("版本链缺少 assetIndex")?;
+    let index_path = paths::assets_indexes_dir().join(format!("{}.json", asset_index.id));
+    if !index_path.exists() {
+        bail!(
+            "资源索引缺失: {}（运行 mcv install {}）",
+            index_path.display(),
+            asset_index.id
+        );
+    }
+    assets::ensure_assets(&dl, &index_path, &asset_index.id).await?;
+
+    // 5. 启动
     let code = launch::launch(&dl, &merged, &inst, &dir, &cfg, &auth_info).await?;
     if code != 0 {
         bail!("游戏退出（退出码 {code}）");
