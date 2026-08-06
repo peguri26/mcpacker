@@ -1,21 +1,20 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 
 use crate::cache;
 use crate::mc::fabric::ensure_libraries;
-use crate::mc::manifest::{maven_path, Library, VersionJson};
+use crate::mc::manifest::{Library, VersionJson, maven_path};
 use crate::net::download::Downloader;
 
-const META_URL: &str = "https://maven.neoforged.net/releases/net/neoforged/neoforge/maven-metadata.xml";
+const META_URL: &str =
+    "https://maven.neoforged.net/releases/net/neoforged/neoforge/maven-metadata.xml";
 const MAVEN_BASE: &str = "https://maven.neoforged.net/releases";
 
 #[derive(Deserialize)]
 struct InstallProfile {
-    #[serde(default)]
-    json: Option<String>,
     data: BTreeMap<String, DataEntry>,
     processors: Vec<Processor>,
     #[serde(default)]
@@ -26,6 +25,7 @@ struct InstallProfile {
 struct DataEntry {
     client: String,
     #[serde(default)]
+    #[allow(dead_code)]
     server: Option<String>,
 }
 
@@ -65,8 +65,11 @@ pub async fn ensure_installed(
     }
 
     // 2. 下载 installer 并解压蓝图
-    let installer_url = format!("{MAVEN_BASE}/net/neoforged/neoforge/{ver}/neoforge-{ver}-installer.jar");
-    let workdir = crate::core::paths::cache_dir().join("installers").join(&ver);
+    let installer_url =
+        format!("{MAVEN_BASE}/net/neoforged/neoforge/{ver}/neoforge-{ver}-installer.jar");
+    let workdir = crate::core::paths::cache_dir()
+        .join("installers")
+        .join(&ver);
     std::fs::create_dir_all(&workdir)?;
     let installer_jar = workdir.join("installer.jar");
     if !installer_jar.exists() {
@@ -88,7 +91,10 @@ pub async fn ensure_installed(
     //    FML 从 -DlibraryDirectory 按坐标加载（GameLocator），不走 sha1 桶
     println!("下载 NeoForge 工具链...");
     let mut installer_libs = profile.libraries.clone();
-    if let Some(pos) = installer_libs.iter().position(|l| l.name.ends_with(":universal")) {
+    if let Some(pos) = installer_libs
+        .iter()
+        .position(|l| l.name.ends_with(":universal"))
+    {
         let ul = installer_libs.remove(pos);
         if let Some(d) = &ul.downloads
             && let Some(a) = &d.artifact
@@ -103,7 +109,10 @@ pub async fn ensure_installed(
     // 5. 找到 PROCESS_MINECRAFT_JAR processor 并执行
     let vanilla_jar = cache::version_jar_path(mc);
     if !vanilla_jar.exists() {
-        bail!("vanilla 客户端缺失: {}（先 mcv install {mc}）", vanilla_jar.display());
+        bail!(
+            "vanilla 客户端缺失: {}（先 mcv install {mc}）",
+            vanilla_jar.display()
+        );
     }
     let patched_rel = bracketed_path(&profile.data["PATCHED"].client);
     let patched_jar = cache::library_path(&patched_rel, "");
@@ -118,7 +127,10 @@ pub async fn ensure_installed(
     let mut vars = BTreeMap::new();
     vars.insert("INSTALLER", installer_jar.display().to_string());
     vars.insert("MINECRAFT_JAR", vanilla_jar.display().to_string());
-    vars.insert("ROOT", crate::core::paths::cache_dir().display().to_string());
+    vars.insert(
+        "ROOT",
+        crate::core::paths::cache_dir().display().to_string(),
+    );
     vars.insert("PATCHED", patched_jar.display().to_string());
     vars.insert("BINPATCH", binpatch.display().to_string());
 
@@ -131,7 +143,10 @@ pub async fn ensure_installed(
     }
     let status = cmd.status().context("运行 installertools 失败")?;
     if !status.success() {
-        bail!("NeoForge 补丁失败（installertools 退出码 {:?}）", status.code());
+        bail!(
+            "NeoForge 补丁失败（installertools 退出码 {:?}）",
+            status.code()
+        );
     }
     if !patched_jar.exists() {
         bail!("补丁未生成: {}", patched_jar.display());
@@ -210,10 +225,15 @@ fn expand_braces(template: &str, vars: &BTreeMap<&str, String>) -> String {
 }
 
 /// 读 zip 内 JSON 文件
-fn read_zip_json<T: for<'de> Deserialize<'de>>(zip_path: &std::path::Path, name: &str) -> Result<T> {
+fn read_zip_json<T: for<'de> Deserialize<'de>>(
+    zip_path: &std::path::Path,
+    name: &str,
+) -> Result<T> {
     let file = std::fs::File::open(zip_path)?;
     let mut zip = zip::ZipArchive::new(file).context("打开 zip")?;
-    let mut entry = zip.by_name(name).with_context(|| format!("zip 内缺少 {name}"))?;
+    let mut entry = zip
+        .by_name(name)
+        .with_context(|| format!("zip 内缺少 {name}"))?;
     let mut text = String::new();
     std::io::Read::read_to_string(&mut entry, &mut text)?;
     serde_json::from_str(&text).with_context(|| format!("解析 {name}"))
@@ -226,7 +246,9 @@ fn extract_zip_file(zip_path: &std::path::Path, name: &str, dest: &std::path::Pa
     }
     let file = std::fs::File::open(zip_path)?;
     let mut zip = zip::ZipArchive::new(file)?;
-    let mut entry = zip.by_name(name).with_context(|| format!("zip 内缺少 {name}"))?;
+    let mut entry = zip
+        .by_name(name)
+        .with_context(|| format!("zip 内缺少 {name}"))?;
     let mut out = std::fs::File::create(dest)?;
     std::io::copy(&mut entry, &mut out)?;
     Ok(())

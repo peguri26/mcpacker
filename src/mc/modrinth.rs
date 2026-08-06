@@ -72,7 +72,8 @@ pub async fn resolve(
 ) -> Result<ResolvedMod> {
     let mut visited = std::collections::HashSet::new();
     let mut transitive = Vec::new();
-    let mut queue = std::collections::VecDeque::from([(slug.to_string(), version_range.to_string())]);
+    let mut queue =
+        std::collections::VecDeque::from([(slug.to_string(), version_range.to_string())]);
     let mut declared: Option<LockedMod> = None;
 
     while let Some((s, range)) = queue.pop_front() {
@@ -133,11 +134,7 @@ async fn resolve_single(
         .find(|f| f.primary)
         .or_else(|| version.files.first())
         .context("版本没有可下载文件")?;
-    let sha1 = file
-        .hashes
-        .get("sha1")
-        .context("文件缺少 sha1")?
-        .clone();
+    let sha1 = file.hashes.get("sha1").context("文件缺少 sha1")?.clone();
     let locked = LockedMod {
         slug: project.slug.clone(),
         project_id: project.id.clone(),
@@ -189,7 +186,8 @@ async fn resolve_version_id(dl: &Downloader, vid: &str) -> Result<(LockedMod, Ve
 async fn get_project(dl: &Downloader, slug_or_id: &str) -> Result<Project> {
     let url = format!("{API_BASE}/project/{}", urlencode(slug_or_id));
     let text = dl.get_text(&url).await?;
-    let p: Project = serde_json::from_str(&text).with_context(|| format!("Modrinth 项目不存在: {slug_or_id}"))?;
+    let p: Project = serde_json::from_str(&text)
+        .with_context(|| format!("Modrinth 项目不存在: {slug_or_id}"))?;
     Ok(p)
 }
 
@@ -222,7 +220,9 @@ fn pick_version<'a>(
         .find(|v| v.version_type == "release")
         .or_else(|| matched.first())
         .copied();
-    v.with_context(|| format!("没有匹配的版本（mc={mc_version}，loader={loader}，范围={version_range}）"))
+    v.with_context(|| {
+        format!("没有匹配的版本（mc={mc_version}，loader={loader}，范围={version_range}）")
+    })
 }
 
 fn range_matches(version_number: &str, range: &str) -> bool {

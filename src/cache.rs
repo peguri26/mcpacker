@@ -34,17 +34,10 @@ pub fn asset_object_path(hash: &str) -> PathBuf {
         .join(hash)
 }
 
-/// cache/natives/<version_id>/<lib_sha1前12>/
-pub fn natives_dir(version_id: &str, lib_sha1: &str) -> PathBuf {
-    paths::natives_dir()
-        .join(version_id)
-        .join(&lib_sha1[..12.min(lib_sha1.len())])
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mc::manifest::{artifact_path, Library};
+    use crate::mc::manifest::{Library, artifact_path};
 
     fn lib(name: &str, path: Option<&str>) -> Library {
         serde_json::from_value(serde_json::json!({

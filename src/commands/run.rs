@@ -1,4 +1,4 @@
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 
 use crate::auth;
 use crate::core::config::Config;
@@ -21,20 +21,29 @@ pub async fn run(offline: bool, account: Option<&str>, username: Option<&str>) -
     let dl = Downloader::new(&cfg);
 
     // 1. 确保 vanilla 版本已安装（幂等），得到具体版本 id
-    let vanilla = crate::commands::install::ensure_version(&dl, &inst.instance.minecraft, None).await?;
+    let vanilla =
+        crate::commands::install::ensure_version(&dl, &inst.instance.minecraft, None).await?;
 
     // 1b. 加载器（M2）：fabric / neoforge，幂等；root id = 补丁版本 id
     let root_id = match inst.instance.loader.as_str() {
         "none" => vanilla.id.clone(),
         "fabric" => {
-            crate::mc::fabric::ensure_installed(&dl, &vanilla.id, inst.instance.loader_version.as_deref())
-                .await?
-                .id
+            crate::mc::fabric::ensure_installed(
+                &dl,
+                &vanilla.id,
+                inst.instance.loader_version.as_deref(),
+            )
+            .await?
+            .id
         }
         "neoforge" => {
-            crate::mc::neoforge::ensure_installed(&dl, &vanilla.id, inst.instance.loader_version.as_deref())
-                .await?
-                .id
+            crate::mc::neoforge::ensure_installed(
+                &dl,
+                &vanilla.id,
+                inst.instance.loader_version.as_deref(),
+            )
+            .await?
+            .id
         }
         other => bail!("未知加载器: {other}"),
     };
@@ -70,7 +79,10 @@ pub async fn run(offline: bool, account: Option<&str>, username: Option<&str>) -
     // 4. 继承链合并 + 游戏资源补齐
     let chain = launch::load_chain(&root_id)?;
     let merged = launch::merge(&chain)?;
-    let asset_index = merged.asset_index.clone().context("版本链缺少 assetIndex")?;
+    let asset_index = merged
+        .asset_index
+        .clone()
+        .context("版本链缺少 assetIndex")?;
     let index_path = paths::assets_indexes_dir().join(format!("{}.json", asset_index.id));
     if !index_path.exists() {
         bail!(

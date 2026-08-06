@@ -15,7 +15,7 @@ mod sync;
 mod update;
 mod verify;
 
-use anyhow::{bail, Result};
+use anyhow::Result;
 
 use crate::cli::{CacheCommand, Cli, Command, ConfigCommand, JavaCommand, ListCommand};
 
@@ -23,9 +23,11 @@ pub async fn run(cli: Cli) -> Result<()> {
     match cli.command {
         Command::Init { name, mc, loader } => init::run(name, mc, loader).await,
         Command::Install { version, r#type } => install::run(version, r#type.as_deref()).await,
-        Command::Run { offline, account, username } => {
-            run::run(offline, account.as_deref(), username.as_deref()).await
-        }
+        Command::Run {
+            offline,
+            account,
+            username,
+        } => run::run(offline, account.as_deref(), username.as_deref()).await,
         Command::Login => login::login().await,
         Command::Logout { all, name } => login::logout(all, name.as_deref()).await,
         Command::Accounts => login::accounts(cli.json).await,
@@ -56,18 +58,9 @@ pub async fn run(cli: Cli) -> Result<()> {
         Command::Remove { target } => remove::run(&target).await,
         Command::Lock { update } => lock::run(update.as_deref()).await,
         Command::Sync => sync::run().await,
-        Command::Update {
-            check,
-            target,
-            all,
-        } => update::run(check, target.as_deref(), all).await,
+        Command::Update { check, target, all } => update::run(check, target.as_deref(), all).await,
         Command::Verify { fix } => verify::run(fix).await,
         Command::Doctor => doctor::run(cli.json).await,
         Command::Backup { output } => backup::run(output.as_deref()).await,
     }
-}
-
-/// 未实现占位：报错并返回非 0 退出码
-pub fn todo(what: &str) -> Result<()> {
-    bail!("{what} 尚未实现")
 }

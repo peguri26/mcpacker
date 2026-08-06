@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 
 use crate::core::config::Config;
 use crate::core::instance::Instance;
@@ -9,12 +9,7 @@ use crate::mc::modrinth;
 use crate::net::download::{Downloader, Job};
 use crate::util;
 
-pub async fn run(
-    target: String,
-    r#type: Option<&str>,
-    no_deps: bool,
-    no_save: bool,
-) -> Result<()> {
+pub async fn run(target: String, r#type: Option<&str>, no_deps: bool, no_save: bool) -> Result<()> {
     let dir = std::env::current_dir()?;
     let mut inst = Instance::load(&dir)?;
     let cfg = Config::load()?;
@@ -35,19 +30,11 @@ pub async fn run(
         let sha1 = util::sha1_file(&dest)?;
         let mut lock = Lock::load_or_new(&dir)?;
         lock.mods.push(LockedMod {
-            slug: dest
-                .file_name()
-                .unwrap()
-                .to_string_lossy()
-                .to_string(),
+            slug: dest.file_name().unwrap().to_string_lossy().to_string(),
             project_id: String::new(),
             version_id: String::new(),
             name: String::new(),
-            filename: dest
-                .file_name()
-                .unwrap()
-                .to_string_lossy()
-                .to_string(),
+            filename: dest.file_name().unwrap().to_string_lossy().to_string(),
             sha1,
             url: String::new(),
             size: 0,
@@ -62,12 +49,15 @@ pub async fn run(
     // 在线 slug（Modrinth）
     let loader = inst.instance.loader.clone();
     if loader == "none" {
-        bail!("实例没有加载器（mcv.toml loader），Modrinth 按加载器筛选版本。请先设置 fabric 或 neoforge");
+        bail!(
+            "实例没有加载器（mcv.toml loader），Modrinth 按加载器筛选版本。请先设置 fabric 或 neoforge"
+        );
     }
     // 具体 mc 版本（解析 latest-* / 范围）
-    let vanilla = crate::commands::install::ensure_version(&dl, &inst.instance.minecraft, None).await?;
+    let vanilla =
+        crate::commands::install::ensure_version(&dl, &inst.instance.minecraft, None).await?;
     let mc_version = vanilla.id.clone();
-    let version_range = if no_save { "*" } else { "*" }; // 默认最新，声明写 *；精确锁定靠 lock
+    let version_range = "*"; // 默认最新，精确锁定靠 lock
 
     println!("解析 {target}（mc={mc_version}，loader={loader}）...");
     let resolved = modrinth::resolve(&dl, &target, &loader, &mc_version, version_range).await?;

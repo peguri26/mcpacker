@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::Path;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 
 use crate::core::config::Config;
@@ -110,7 +110,11 @@ async fn install_mrpack(dl: &Downloader, dir: &Path, zip_path: &Path) -> Result<
     };
 
     // 建实例
-    let inst = Instance::new(idx.name.clone(), minecraft.clone(), loader_clean.to_string());
+    let inst = Instance::new(
+        idx.name.clone(),
+        minecraft.clone(),
+        loader_clean.to_string(),
+    );
     inst.save(dir)?;
     println!("已建实例（mc={minecraft}，loader={loader_clean}）");
 
@@ -152,7 +156,8 @@ async fn install_curseforge(dl: &Downloader, dir: &Path, zip_path: &Path) -> Res
     let mut manifest_text = String::new();
     zip.by_name("manifest.json")?
         .read_to_string(&mut manifest_text)?;
-    let manifest: CurseManifest = serde_json::from_str(&manifest_text).context("解析 manifest.json")?;
+    let manifest: CurseManifest =
+        serde_json::from_str(&manifest_text).context("解析 manifest.json")?;
 
     println!("整合包: {} {}", manifest.name, manifest.version);
     let loader = manifest
@@ -169,9 +174,16 @@ async fn install_curseforge(dl: &Downloader, dir: &Path, zip_path: &Path) -> Res
         _ => "none",
     };
 
-    let inst = Instance::new(manifest.name.clone(), manifest.minecraft.version.clone(), loader_clean.to_string());
+    let inst = Instance::new(
+        manifest.name.clone(),
+        manifest.minecraft.version.clone(),
+        loader_clean.to_string(),
+    );
     inst.save(dir)?;
-    println!("已建实例（mc={}，loader={loader_clean}）", manifest.minecraft.version);
+    println!(
+        "已建实例（mc={}，loader={loader_clean}）",
+        manifest.minecraft.version
+    );
 
     // 下载：key 优先 → 公共代理兜底
     let mut jobs = Vec::new();
@@ -184,7 +196,11 @@ async fn install_curseforge(dl: &Downloader, dir: &Path, zip_path: &Path) -> Res
             .map(|s| s.to_string())
             .unwrap_or_else(|| format!("{}-{}.jar", f.project_id, f.file_id));
         let dest = dir.join("mods").join(filename);
-        jobs.push(Job { url, dest, sha1: None });
+        jobs.push(Job {
+            url,
+            dest,
+            sha1: None,
+        });
     }
     println!("下载 {} 个文件...", jobs.len());
     dl.download_many(jobs).await?;
@@ -243,7 +259,11 @@ async fn curseforge_download_url(
 }
 
 /// 解压 zip 内 <prefix>/ 下所有文件到目标目录
-fn extract_overrides(zip: &mut zip::ZipArchive<std::fs::File>, dest: &Path, prefix: &str) -> Result<()> {
+fn extract_overrides(
+    zip: &mut zip::ZipArchive<std::fs::File>,
+    dest: &Path,
+    prefix: &str,
+) -> Result<()> {
     let mut extracted = 0usize;
     for i in 0..zip.len() {
         let mut entry = zip.by_index(i)?;

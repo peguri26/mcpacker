@@ -69,10 +69,7 @@ pub struct Arguments {
 #[serde(untagged)]
 pub enum ArgumentValue {
     Plain(String),
-    Ruled {
-        rules: Vec<Rule>,
-        value: RuleValue,
-    },
+    Ruled { rules: Vec<Rule>, value: RuleValue },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -161,6 +158,7 @@ pub struct Downloads {
     #[serde(default)]
     pub client: Option<Artifact>,
     #[serde(default)]
+    #[allow(dead_code)]
     pub server: Option<Artifact>,
 }
 
@@ -187,7 +185,12 @@ pub fn parse_coord(name: &str) -> (String, String, String, Option<String>) {
     let parts: Vec<&str> = name.split(':').collect();
     match parts.len() {
         3 => (parts[0].into(), parts[1].into(), parts[2].into(), None),
-        4 => (parts[0].into(), parts[1].into(), parts[2].into(), Some(parts[3].into())),
+        4 => (
+            parts[0].into(),
+            parts[1].into(),
+            parts[2].into(),
+            Some(parts[3].into()),
+        ),
         _ => (name.into(), String::new(), String::new(), None),
     }
 }
@@ -199,7 +202,13 @@ pub fn maven_path(name: &str) -> String {
         Some(c) => format!("{artifact}-{version}-{c}.jar"),
         None => format!("{artifact}-{version}.jar"),
     };
-    format!("{}/{}/{}/{}", group.replace('.', "/"), artifact, version, file)
+    format!(
+        "{}/{}/{}/{}",
+        group.replace('.', "/"),
+        artifact,
+        version,
+        file
+    )
 }
 
 /// library 实际下载目标（优先 downloads.artifact.path，否则按坐标拼）
@@ -220,7 +229,12 @@ pub fn resolve_version<'a>(
     type_filter: Option<&str>,
 ) -> Result<&'a ManifestVersion> {
     let matches_type = |v: &ManifestVersion| type_filter.is_none_or(|t| v.kind == t);
-    let find = |id: &str| manifest.versions.iter().find(|v| v.id == id && matches_type(v));
+    let find = |id: &str| {
+        manifest
+            .versions
+            .iter()
+            .find(|v| v.id == id && matches_type(v))
+    };
 
     let v = match arg {
         "latest-release" => find(&manifest.latest.release),
@@ -251,4 +265,3 @@ pub fn classifier_path(rel_coord: &str, classifier: &str) -> String {
         classifier
     )
 }
-

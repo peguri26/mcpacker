@@ -1,15 +1,15 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 
 use crate::cache;
 use crate::core::config::Config;
 use crate::core::instance::Instance;
 use crate::core::paths;
 use crate::mc::manifest::{
-    artifact_path, classifier_path, ArgumentValue, AssetIndexInfo, JavaVersion, Library,
-    LoggingConfig, VersionJson,
+    ArgumentValue, AssetIndexInfo, JavaVersion, Library, LoggingConfig, VersionJson, artifact_path,
+    classifier_path,
 };
 use crate::mc::rules::rules_match;
 use crate::net::download::Downloader;
@@ -108,11 +108,9 @@ pub fn merge(chain: &[VersionJson]) -> Result<Merged> {
     }
 
     // rules 平台过滤
-    merged.libraries.retain(|l| {
-        l.rules
-            .as_ref()
-            .is_none_or(|rules| rules_match(rules))
-    });
+    merged
+        .libraries
+        .retain(|l| l.rules.as_ref().is_none_or(|rules| rules_match(rules)));
 
     // natives 收集：老格式（natives 字段 + classifiers）与新格式（坐标带 :natives- 段）
     let libs = merged.libraries.clone();
@@ -120,9 +118,10 @@ pub fn merge(chain: &[VersionJson]) -> Result<Merged> {
         if let Some(natives) = &lib.natives {
             if let Some(d) = &lib.downloads
                 && let Some(cs) = &d.classifiers
-                    && let Some(key) = natives_classifier_key(natives, cs) {
-                        merged.native_jars.push((lib.clone(), Some(key)));
-                    }
+                && let Some(key) = natives_classifier_key(natives, cs)
+            {
+                merged.native_jars.push((lib.clone(), Some(key)));
+            }
         } else if lib.name.contains(":natives-") {
             merged.native_jars.push((lib.clone(), None));
         }
@@ -166,10 +165,15 @@ fn ensure_natives(merged: &Merged) -> Result<PathBuf> {
         let d = lib.downloads.as_ref().context("natives 库缺少 downloads")?;
         let (rel, sha1, exclude) = match classifier {
             Some(key) => {
-                let cs = d.classifiers.as_ref().context("natives 库缺少 classifiers")?;
+                let cs = d
+                    .classifiers
+                    .as_ref()
+                    .context("natives 库缺少 classifiers")?;
                 let a = cs.get(key).context("classifier 不存在")?;
                 (
-                    a.path.clone().unwrap_or_else(|| classifier_path(&lib.name, key)),
+                    a.path
+                        .clone()
+                        .unwrap_or_else(|| classifier_path(&lib.name, key)),
                     a.sha1.clone(),
                     lib.extract.as_ref().map(|e| e.exclude.clone()),
                 )
@@ -185,7 +189,10 @@ fn ensure_natives(merged: &Merged) -> Result<PathBuf> {
         };
         let jar = cache::library_path(&rel, &sha1);
         if !jar.exists() {
-            bail!("natives 文件缺失: {}（运行 mcv install 修复）", jar.display());
+            bail!(
+                "natives 文件缺失: {}（运行 mcv install 修复）",
+                jar.display()
+            );
         }
         let out = dir.join(&sha1[..12.min(sha1.len())]);
         if !out.join("stamp").exists() {
@@ -206,9 +213,10 @@ fn extract_jar(jar: &Path, dest: &Path, exclude: Option<&[String]>) -> Result<()
             continue;
         }
         if let Some(ex) = exclude
-            && ex.iter().any(|e| name.starts_with(e)) {
-                continue;
-            }
+            && ex.iter().any(|e| name.starts_with(e))
+        {
+            continue;
+        }
         let out = dest.join(&name);
         if let Some(p) = out.parent() {
             std::fs::create_dir_all(p)?;
@@ -235,7 +243,10 @@ fn classpath(merged: &Merged) -> Result<String> {
     }
     let client = cache::version_jar_path(&merged.client_jar_id);
     if !client.exists() {
-        bail!("客户端 jar 缺失: {}（运行 mcv install 修复）", client.display());
+        bail!(
+            "客户端 jar 缺失: {}（运行 mcv install 修复）",
+            client.display()
+        );
     }
     entries.push(client);
     Ok(entries
@@ -278,24 +289,37 @@ pub async fn launch(
     auth: &AuthInfo,
 ) -> Result<i32> {
     let natives = ensure_natives(merged)?;
-    let java_major = merged.java_version.as_ref().map(|j| j.major_version).unwrap_or(8);
+    let java_major = merged
+        .java_version
+        .as_ref()
+        .map(|j| j.major_version)
+        .unwrap_or(8);
     let java = crate::java::resolve_java(java_major)?;
     let cp = classpath(merged)?;
-    let asset_index = merged.asset_index.clone().context("版本链缺少 assetIndex")?;
+    let asset_index = merged
+        .asset_index
+        .clone()
+        .context("版本链缺少 assetIndex")?;
 
     // logging 文件（版本 JSON 声明，缺失则下载；失败不阻断启动）
     let mut vars = BTreeMap::new();
     if let Some(log) = &merged.logging {
         let log_path = paths::logging_path(&merged.version_id, &log.file.sha1);
         if !log_path.exists()
-            && let Err(e) = dl.download_to(&log.file.url, &log_path, Some(&log.file.sha1)).await {
-                eprintln!("警告: log4j 配置下载失败，跳过: {e:#}");
-            }
+            && let Err(e) = dl
+                .download_to(&log.file.url, &log_path, Some(&log.file.sha1))
+                .await
+        {
+            eprintln!("警告: log4j 配置下载失败，跳过: {e:#}");
+        }
         if log_path.exists() {
             vars.insert("path", log_path.display().to_string());
         }
     }
-    vars.insert("library_directory", paths::libraries_dir().display().to_string());
+    vars.insert(
+        "library_directory",
+        paths::libraries_dir().display().to_string(),
+    );
     vars.insert("assets_root", paths::assets_dir().display().to_string());
     vars.insert("assets_index_name", asset_index.id.clone());
     vars.insert("game_directory", dir.display().to_string());
@@ -314,7 +338,10 @@ pub async fn launch(
     vars.insert("resolution_height", "480".to_string());
     let _ = cfg;
 
-    let main_class = merged.main_class.as_ref().context("版本 JSON 缺少 mainClass")?;
+    let main_class = merged
+        .main_class
+        .as_ref()
+        .context("版本 JSON 缺少 mainClass")?;
 
     let mut cmd = std::process::Command::new(&java);
     cmd.current_dir(dir);

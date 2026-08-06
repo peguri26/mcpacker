@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 
 use crate::core::config::Config;
@@ -60,10 +60,7 @@ pub fn java_bin(root: &Path) -> PathBuf {
 
 /// 解析 release 文件中的 JAVA_VERSION（如 "25.0.1"）→ 主版本号
 pub fn java_version_from_release(root: &Path) -> Option<String> {
-    for rel in [
-        root.join("release"),
-        root.join("Contents/Home/release"),
-    ] {
+    for rel in [root.join("release"), root.join("Contents/Home/release")] {
         if let Ok(text) = std::fs::read_to_string(rel) {
             for line in text.lines() {
                 if let Some(v) = line.strip_prefix("JAVA_VERSION=\"") {
@@ -171,9 +168,7 @@ pub fn resolve_java(major: i32) -> Result<PathBuf> {
     if let Some((path, _v)) = detect_system_java() {
         return Ok(path);
     }
-    bail!(
-        "需要 Java {major}（版本 JSON 要求），未找到。运行 mcv java install {major} 安装"
-    );
+    bail!("需要 Java {major}（版本 JSON 要求），未找到。运行 mcv java install {major} 安装");
 }
 
 /// 检测系统 Java：JAVA_HOME 优先，其次 PATH 上的 java。返回 (路径, 主版本号)
@@ -181,18 +176,20 @@ pub fn detect_system_java() -> Option<(PathBuf, i32)> {
     if let Ok(jh) = std::env::var("JAVA_HOME") {
         let p = PathBuf::from(jh).join("bin/java");
         if p.exists()
-            && let Some(v) = probe_version(&p) {
-                return Some((p, v));
-            }
+            && let Some(v) = probe_version(&p)
+        {
+            return Some((p, v));
+        }
     }
     // PATH 上的 java（Unix 风格查找）
     if let Ok(path) = std::env::var("PATH") {
         for dir in path.split(':') {
             let cand = PathBuf::from(dir).join("java");
             if cand.exists()
-                && let Some(v) = probe_version(&cand) {
-                    return Some((cand, v));
-                }
+                && let Some(v) = probe_version(&cand)
+            {
+                return Some((cand, v));
+            }
         }
     }
     None

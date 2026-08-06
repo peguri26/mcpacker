@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::time::{Duration, SystemTime};
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::core::config::Config;
@@ -57,8 +57,10 @@ struct TokenResp {
 
 #[derive(Deserialize)]
 struct XblResp {
-    Token: String,
-    DisplayClaims: XblClaims,
+    #[serde(rename = "Token")]
+    token: String,
+    #[serde(rename = "DisplayClaims")]
+    display_claims: XblClaims,
 }
 
 #[derive(Deserialize)]
@@ -117,9 +119,10 @@ pub fn pick_account<'a>(auth: &'a Auth, name: Option<&str>) -> Result<&'a Accoun
             .with_context(|| format!("账号 {n} 不存在（mcv accounts 查看）"));
     }
     if let Some(active) = &auth.active
-        && let Some(acc) = auth.accounts.get(active) {
-            return Ok(acc);
-        }
+        && let Some(acc) = auth.accounts.get(active)
+    {
+        return Ok(acc);
+    }
     let newest = auth
         .accounts
         .values()
@@ -157,9 +160,7 @@ pub async fn login() -> Result<String> {
 
     // 2. 轮询微软令牌
     let token = poll_token(&dl, &resp).await?;
-    let refresh_token = token
-        .refresh_token
-        .context("微软未返回 refresh_token")?;
+    let refresh_token = token.refresh_token.context("微软未返回 refresh_token")?;
 
     // 3. XBL → XSTS → Minecraft token → profile
     let (xbl_token, _uhs1) = xbl_authenticate(&dl, &token.access_token).await?;
@@ -242,13 +243,13 @@ async fn xbl_authenticate(dl: &Downloader, ms_token: &str) -> Result<(String, St
         .json()
         .await?;
     let uhs = resp
-        .DisplayClaims
+        .display_claims
         .xui
         .first()
         .context("XBL 响应缺少 uhs")?
         .uhs
         .clone();
-    Ok((resp.Token, uhs))
+    Ok((resp.token, uhs))
 }
 
 async fn xsts_authorize(dl: &Downloader, xbl_token: &str) -> Result<(String, String)> {
@@ -278,13 +279,13 @@ async fn xsts_authorize(dl: &Downloader, xbl_token: &str) -> Result<(String, Str
     }
     let resp: XblResp = serde_json::from_str(&text)?;
     let uhs = resp
-        .DisplayClaims
+        .display_claims
         .xui
         .first()
         .context("XSTS 响应缺少 uhs")?
         .uhs
         .clone();
-    Ok((resp.Token, uhs))
+    Ok((resp.token, uhs))
 }
 
 async fn mc_login(dl: &Downloader, uhs: &str, xsts_token: &str) -> Result<McTokenResp> {
@@ -343,7 +344,9 @@ pub async fn refresh(acc: &Account) -> Result<Account> {
         .error_for_status()?
         .json::<TokenResp>()
         .await?;
-    let refresh_token = resp.refresh_token.unwrap_or_else(|| acc.refresh_token.clone());
+    let refresh_token = resp
+        .refresh_token
+        .unwrap_or_else(|| acc.refresh_token.clone());
 
     let (xbl_token, _) = xbl_authenticate(&dl, &resp.access_token).await?;
     let (xsts_token, uhs) = xsts_authorize(&dl, &xbl_token).await?;

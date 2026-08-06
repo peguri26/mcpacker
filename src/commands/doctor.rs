@@ -45,7 +45,11 @@ pub async fn run(json: bool) -> Result<()> {
             println!(
                 "{} 账号 {name}{}",
                 if expired { "✗" } else { "✓" },
-                if expired { "（令牌已过期，运行时自动刷新）" } else { "" }
+                if expired {
+                    "（令牌已过期，运行时自动刷新）"
+                } else {
+                    ""
+                }
             );
         }
     }

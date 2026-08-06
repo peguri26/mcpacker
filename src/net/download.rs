@@ -1,13 +1,13 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use futures::stream::{self, StreamExt};
 
 use crate::core::config::Config;
 use crate::util;
 
-use super::provider::{provider_for, DownloadProvider};
+use super::provider::{DownloadProvider, provider_for};
 
 pub struct Downloader {
     pub client: reqwest::Client,
@@ -22,9 +22,10 @@ fn resolve_proxy(cfg: &Config) -> Option<String> {
     }
     for var in ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"] {
         if let Ok(v) = std::env::var(var)
-            && !v.is_empty() {
-                return Some(v);
-            }
+            && !v.is_empty()
+        {
+            return Some(v);
+        }
     }
     Some("http://127.0.0.1:7890".to_string())
 }
@@ -37,12 +38,13 @@ pub struct Job {
 
 impl Downloader {
     pub fn new(cfg: &Config) -> Self {
-        let mut builder = reqwest::Client::builder()
-            .user_agent(format!("mcv/{}", env!("CARGO_PKG_VERSION")));
+        let mut builder =
+            reqwest::Client::builder().user_agent(format!("mcv/{}", env!("CARGO_PKG_VERSION")));
         if let Some(proxy) = resolve_proxy(cfg)
-            && let Ok(p) = reqwest::Proxy::all(&proxy) {
-                builder = builder.proxy(p);
-            }
+            && let Ok(p) = reqwest::Proxy::all(&proxy)
+        {
+            builder = builder.proxy(p);
+        }
         let client = builder.build().expect("构建 HTTP 客户端");
         Downloader {
             client,
@@ -61,7 +63,12 @@ impl Downloader {
     }
 
     /// 下载到 dest；已存在且 sha1 正确则跳过；失败重试一次
-    pub async fn download_to(&self, url: &str, dest: &Path, expected_sha1: Option<&str>) -> Result<()> {
+    pub async fn download_to(
+        &self,
+        url: &str,
+        dest: &Path,
+        expected_sha1: Option<&str>,
+    ) -> Result<()> {
         if dest.exists() {
             match expected_sha1 {
                 Some(sha) if util::sha1_file(dest)? == sha => return Ok(()),

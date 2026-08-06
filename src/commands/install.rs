@@ -3,16 +3,15 @@ use anyhow::{Context, Result};
 use crate::cache;
 use crate::core::paths;
 use crate::mc::fabric::library_jobs;
-use crate::mc::manifest::{resolve_version, VersionJson, VersionManifest};
+use crate::mc::manifest::{VersionJson, VersionManifest, resolve_version};
 use crate::net::download::{Downloader, Job};
 
 const MANIFEST_URL: &str = "https://piston-meta.mojang.com/mc/game/version_manifest_v2.json";
 
 pub async fn run(version: String, r#type: Option<&str>) -> Result<()> {
     // 整合包安装：本地 .mrpack/.zip 文件或 URL
-    let is_pack = version.ends_with(".mrpack")
-        || version.ends_with(".zip")
-        || version.starts_with("http");
+    let is_pack =
+        version.ends_with(".mrpack") || version.ends_with(".zip") || version.starts_with("http");
     if is_pack {
         let cfg = crate::core::config::Config::load()?;
         let dl = Downloader::new(&cfg);

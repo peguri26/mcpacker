@@ -11,8 +11,6 @@ use crate::net::download::{Downloader, Job};
 #[derive(Deserialize)]
 pub struct AssetIndex {
     pub objects: BTreeMap<String, AssetObject>,
-    #[serde(rename = "virtual", default)]
-    pub virtual_: bool,
 }
 
 #[derive(Deserialize)]

@@ -2,7 +2,9 @@ use anyhow::{Context, Result};
 use serde::Deserialize;
 
 use crate::cache;
-use crate::mc::manifest::{maven_path, Artifact, Arguments, Downloads, Library, LibraryDownloads, VersionJson};
+use crate::mc::manifest::{
+    Arguments, Artifact, Downloads, Library, LibraryDownloads, VersionJson, maven_path,
+};
 use crate::net::download::Downloader;
 
 #[derive(Deserialize)]
@@ -38,7 +40,11 @@ struct LauncherMeta {
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum MainClass {
-    Pair { client: String, server: String },
+    Pair {
+        client: String,
+        #[allow(dead_code)]
+        server: String,
+    },
     Single(String),
 }
 
@@ -54,6 +60,7 @@ impl MainClass {
 #[derive(Deserialize)]
 struct LauncherLibraries {
     #[serde(default)]
+    #[allow(dead_code)]
     client: Vec<FabricLib>,
     #[serde(default)]
     common: Vec<FabricLib>,
@@ -175,14 +182,14 @@ pub async fn ensure_libraries(dl: &Downloader, libs: &[Library]) -> Result<usize
 /// 收集库下载任务（调用方需已过滤 rules；natives 老格式 classifier 一并处理）
 pub fn library_jobs(libs: &[Library]) -> Vec<crate::net::download::Job> {
     use crate::mc::rules::rules_match;
-    
 
     let mut jobs = Vec::new();
     for lib in libs {
         if let Some(rules) = &lib.rules
-            && !rules_match(rules) {
-                continue;
-            }
+            && !rules_match(rules)
+        {
+            continue;
+        }
         if let Some(d) = &lib.downloads {
             if let Some(a) = &d.artifact {
                 if a.url.is_empty() {
@@ -203,18 +210,19 @@ pub fn library_jobs(libs: &[Library]) -> Vec<crate::net::download::Job> {
             // 老格式 natives（1.20 及以前）
             if let Some(natives) = &lib.natives
                 && let Some(cs) = &d.classifiers
-                    && let Some(key) = natives_classifier_key(natives, cs)
-                        && let Some(a) = cs.get(&key) {
-                            let rel = a
-                                .path
-                                .clone()
-                                .unwrap_or_else(|| crate::mc::manifest::classifier_path(&lib.name, &key));
-                            jobs.push(crate::net::download::Job {
-                                url: a.url.clone(),
-                                dest: cache::library_path(&rel, &a.sha1),
-                                sha1: Some(a.sha1.clone()),
-                            });
-                        }
+                && let Some(key) = natives_classifier_key(natives, cs)
+                && let Some(a) = cs.get(&key)
+            {
+                let rel = a
+                    .path
+                    .clone()
+                    .unwrap_or_else(|| crate::mc::manifest::classifier_path(&lib.name, &key));
+                jobs.push(crate::net::download::Job {
+                    url: a.url.clone(),
+                    dest: cache::library_path(&rel, &a.sha1),
+                    sha1: Some(a.sha1.clone()),
+                });
+            }
         } else if let Some(base) = &lib.url {
             // 老库：url 前缀 + 坐标，无 sha1
             let rel = maven_path(&lib.name);

@@ -12,13 +12,11 @@ pub async fn run(output: Option<&str>) -> Result<()> {
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_else(|| "mcv-instance".to_string());
     let date: String = chrono_lite();
-    let out = output
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| {
-            dirs::home_dir()
-                .unwrap_or_else(|| std::path::PathBuf::from("."))
-                .join("mcv-backups")
-        });
+    let out = output.map(std::path::PathBuf::from).unwrap_or_else(|| {
+        dirs::home_dir()
+            .unwrap_or_else(|| std::path::PathBuf::from("."))
+            .join("mcv-backups")
+    });
     std::fs::create_dir_all(&out)?;
     let dest = out.join(format!("{name}-{date}.zip"));
 
@@ -32,10 +30,7 @@ pub async fn run(output: Option<&str>) -> Result<()> {
     Ok(())
 }
 
-fn zip_saves(
-    dir: &std::path::Path,
-    zip: &mut zip::ZipWriter<std::fs::File>,
-) -> Result<()> {
+fn zip_saves(dir: &std::path::Path, zip: &mut zip::ZipWriter<std::fs::File>) -> Result<()> {
     let opts = zip::write::SimpleFileOptions::default();
     for e in std::fs::read_dir(dir)? {
         let e = e?;
@@ -70,7 +65,7 @@ fn chrono_lite() -> String {
 fn civil_from_days(z: i64) -> (i64, i64, i64) {
     let z = z + 719468;
     let era = if z >= 0 { z } else { z - 146096 } / 146097;
-    let doe = z - era * 146097 ;
+    let doe = z - era * 146097;
     let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
     let y = yoe + era * 400;
     let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
@@ -86,7 +81,7 @@ mod tests {
 
     #[test]
     fn known_dates() {
-        assert_eq!(civil_from_days(1970 - 1970 + 0), (1970, 1, 1));
+        assert_eq!(civil_from_days(0), (1970, 1, 1));
         let _ = chrono_lite();
     }
 }

@@ -38,9 +38,10 @@ fn os_applies(os: &OsRule) -> bool {
         }
     }
     if let Some(arch) = &os.arch
-        && arch != util::mojang_arch() {
-            return false;
-        }
+        && arch != util::mojang_arch()
+    {
+        return false;
+    }
     // os.version 不匹配：忽略（极少使用，官方 launcher 用 JVM 属性匹配）
     true
 }
@@ -61,21 +62,33 @@ mod tests {
 
     #[test]
     fn allow_matching_os() {
-        let os = if std::env::consts::OS == "macos" { "osx" } else { std::env::consts::OS };
+        let os = if std::env::consts::OS == "macos" {
+            "osx"
+        } else {
+            std::env::consts::OS
+        };
         let r = rule(json!({"action": "allow", "os": {"name": os}}));
         assert!(rules_match(&[r]));
     }
 
     #[test]
     fn disallow_matching_os() {
-        let os = if std::env::consts::OS == "macos" { "osx" } else { std::env::consts::OS };
+        let os = if std::env::consts::OS == "macos" {
+            "osx"
+        } else {
+            std::env::consts::OS
+        };
         let r = rule(json!({"action": "disallow", "os": {"name": os}}));
         assert!(!rules_match(&[r]));
     }
 
     #[test]
     fn disallow_then_allow_wins_last() {
-        let os = if std::env::consts::OS == "macos" { "osx" } else { std::env::consts::OS };
+        let os = if std::env::consts::OS == "macos" {
+            "osx"
+        } else {
+            std::env::consts::OS
+        };
         let r1 = rule(json!({"action": "disallow", "os": {"name": os}}));
         let r2 = rule(json!({"action": "allow", "os": {"name": os}}));
         assert!(rules_match(&[r1, r2]));

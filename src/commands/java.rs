@@ -10,7 +10,8 @@ pub async fn list(json: bool) -> Result<()> {
     let installed = java::installed_list();
     let system = java::detect_system_java();
     if json {
-        let sys = system.map(|(p, v)| serde_json::json!({ "path": p.display().to_string(), "major": v }));
+        let sys =
+            system.map(|(p, v)| serde_json::json!({ "path": p.display().to_string(), "major": v }));
         let v = serde_json::json!({
             "managed": installed.iter().map(|(m, v)| serde_json::json!({"major": m, "version": v})).collect::<Vec<_>>(),
             "system": sys,

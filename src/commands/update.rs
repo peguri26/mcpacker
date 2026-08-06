@@ -27,7 +27,8 @@ pub async fn run(check: bool, target: Option<&str>, all: bool) -> Result<()> {
     if inst.instance.loader == "none" {
         anyhow::bail!("实例没有加载器，没有可更新的 mod");
     }
-    let vanilla = crate::commands::install::ensure_version(&dl, &inst.instance.minecraft, None).await?;
+    let vanilla =
+        crate::commands::install::ensure_version(&dl, &inst.instance.minecraft, None).await?;
     let mc_version = vanilla.id.clone();
     let loader = inst.instance.loader.clone();
 
@@ -37,10 +38,11 @@ pub async fn run(check: bool, target: Option<&str>, all: bool) -> Result<()> {
             continue;
         }
         // 查该项目最新可用版本
-        let latest = match crate::mc::modrinth::latest_matching(&dl, &m.slug, &loader, &mc_version).await {
-            Ok(v) => v,
-            Err(_) => continue,
-        };
+        let latest =
+            match crate::mc::modrinth::latest_matching(&dl, &m.slug, &loader, &mc_version).await {
+                Ok(v) => v,
+                Err(_) => continue,
+            };
         if latest != m.version_id {
             has_update = true;
             if check {
@@ -70,7 +72,9 @@ async fn update_modpack(dl: &Downloader, dir: &std::path::Path) -> Result<()> {
         anyhow::bail!("当前实例不是整合包安装的（mcv.toml 无 [modpack] 段）");
     };
     if mp.source != "modrinth" {
-        anyhow::bail!("CurseForge 整合包暂不支持自动升级检查，请到 CurseForge 网站手动下载新版 zip 重新安装");
+        anyhow::bail!(
+            "CurseForge 整合包暂不支持自动升级检查，请到 CurseForge 网站手动下载新版 zip 重新安装"
+        );
     }
     // 搜索项目（按名称）
     let url = format!(
@@ -84,7 +88,9 @@ async fn update_modpack(dl: &Downloader, dir: &std::path::Path) -> Result<()> {
         .context("Modrinth 搜不到该整合包项目")?;
     // 最新版本
     let vtext = dl
-        .get_text(&format!("https://api.modrinth.com/v2/project/{slug}/version"))
+        .get_text(&format!(
+            "https://api.modrinth.com/v2/project/{slug}/version"
+        ))
         .await?;
     let versions: Vec<serde_json::Value> = serde_json::from_str(&vtext)?;
     let latest = versions
@@ -114,4 +120,3 @@ fn urlencode(s: &str) -> String {
     }
     out
 }
-

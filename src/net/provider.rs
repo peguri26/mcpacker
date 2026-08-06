@@ -19,13 +19,34 @@ pub struct Bmclapi;
 impl DownloadProvider for Bmclapi {
     fn rewrite(&self, url: &str) -> String {
         const MAP: &[(&str, &str)] = &[
-            ("https://piston-meta.mojang.com", "https://bmclapi2.bangbang93.com"),
-            ("https://piston-data.mojang.com", "https://bmclapi2.bangbang93.com"),
-            ("https://libraries.minecraft.net", "https://bmclapi2.bangbang93.com/libraries"),
-            ("https://resources.download.minecraft.net", "https://bmclapi2.bangbang93.com/assets"),
-            ("https://maven.neoforged.net/releases/", "https://bmclapi2.bangbang93.com/maven/"),
-            ("https://meta.fabricmc.net", "https://bmclapi2.bangbang93.com/fabric-meta"),
-            ("https://maven.fabricmc.net", "https://bmclapi2.bangbang93.com/maven"),
+            (
+                "https://piston-meta.mojang.com",
+                "https://bmclapi2.bangbang93.com",
+            ),
+            (
+                "https://piston-data.mojang.com",
+                "https://bmclapi2.bangbang93.com",
+            ),
+            (
+                "https://libraries.minecraft.net",
+                "https://bmclapi2.bangbang93.com/libraries",
+            ),
+            (
+                "https://resources.download.minecraft.net",
+                "https://bmclapi2.bangbang93.com/assets",
+            ),
+            (
+                "https://maven.neoforged.net/releases/",
+                "https://bmclapi2.bangbang93.com/maven/",
+            ),
+            (
+                "https://meta.fabricmc.net",
+                "https://bmclapi2.bangbang93.com/fabric-meta",
+            ),
+            (
+                "https://maven.fabricmc.net",
+                "https://bmclapi2.bangbang93.com/maven",
+            ),
         ];
         for (from, to) in MAP {
             if let Some(rest) = url.strip_prefix(from) {
@@ -62,7 +83,8 @@ mod tests {
     #[test]
     fn libraries_rewritten() {
         assert_eq!(
-            bmclapi().rewrite("https://libraries.minecraft.net/org/lwjgl/lwjgl/3.4.1/lwjgl-3.4.1.jar"),
+            bmclapi()
+                .rewrite("https://libraries.minecraft.net/org/lwjgl/lwjgl/3.4.1/lwjgl-3.4.1.jar"),
             "https://bmclapi2.bangbang93.com/libraries/org/lwjgl/lwjgl/3.4.1/lwjgl-3.4.1.jar"
         );
     }
