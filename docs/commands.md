@@ -416,7 +416,7 @@ Supported keys:
 Manage dedicated headless Minecraft server and remote deployment.
 
 ```bash
-mcv server init [--mc <version>] [--loader <none|fabric>] [--agree-eula] [--port <25565>]
+mcv server init [--mc <version>] [--loader <none|fabric|neoforge>] [--agree-eula] [--port <25565>]
 mcv server run [--memory <4G>] [--nogui] [--jvm-args <args>]
 mcv server deploy <target> [--remote-dir <path>] [--port <ssh-port>] [--identity <key>] [--run] [--memory <4G>]
 mcv server export [-o <path>]
@@ -425,7 +425,7 @@ mcv server export [-o <path>]
 Subcommands:
 
 - `init`: Downloads the official vanilla `server.jar` from the Mojang manifest (plus the Fabric server launcher when `--loader fabric`). Automatically filters out client-only mods. Generates `eula.txt` and `server.properties` (an existing `server.properties` is kept as-is).
-  `--loader neoforge` is rejected: NeoForge ships no ready-made server jar, its installer has to patch the vanilla one.
+  `--loader neoforge` runs the NeoForge installer's processor chain over the vanilla server jar (as the official installer does) and writes `neoforge_args.txt`, which `mcv server run` launches through.
 - `run`: Spawns the dedicated server with specified memory allocation in headless mode. Automatically ensures client-only mods (like Sodium/Iris) are excluded from server `mods/`.
 - `deploy`: Synchronizes `mcv.toml`, `mcv.lock`, `config/`, `server.properties` and local mods to a remote Linux server over SSH/SCP. No bulky jars are uploaded — the remote server downloads the mods it needs itself. `--port` is the **SSH** port (not the Minecraft port, which comes from `server.properties`). With `--run` the remote server is started detached (`setsid nohup`), logging to `server.log` with its pid in `server.pid`, and the pid is checked before reporting success.
 - `export`: Writes a lightweight server deployment archive (`<name>-server.tar.gz`, a few hundred KB) with the configuration, lockfile, `server.properties` and local mods — every public jar is left for the server to fetch.

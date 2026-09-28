@@ -9,6 +9,31 @@ use crate::mc::fabric::ensure_libraries;
 use crate::mc::manifest::{Library, VersionJson, maven_path};
 use crate::net::download::Downloader;
 
+/// Which side of the install profile to run
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Side {
+    Client,
+    Server,
+}
+
+impl DataEntry {
+    fn var(&self, side: Side) -> &str {
+        match side {
+            Side::Client => &self.client,
+            Side::Server => self.server.as_deref().unwrap_or(&self.client),
+        }
+    }
+}
+
+impl Side {
+    fn name(self) -> &'static str {
+        match self {
+            Side::Client => "client",
+            Side::Server => "server",
+        }
+    }
+}
+
 const META_URL: &str =
     "https://maven.neoforged.net/releases/net/neoforged/neoforge/maven-metadata.xml";
 const MAVEN_BASE: &str = "https://maven.neoforged.net/releases";
@@ -24,8 +49,8 @@ struct InstallProfile {
 #[derive(Deserialize, Clone)]
 struct DataEntry {
     client: String,
+    /// Server-side variant of the same entry
     #[serde(default)]
-    #[allow(dead_code)]
     server: Option<String>,
 }
 
@@ -43,28 +68,121 @@ struct Processor {
     sides: Vec<String>,
 }
 
-/// Ensure NeoForge is installed (idempotent): download installer -> run installertools -> generate version JSON
+/// Ensure NeoForge is installed for the client (idempotent): download installer, run the
+/// processor chain, write the generated version JSON into the shared cache.
 pub async fn ensure_installed(
     dl: &Downloader,
     mc: &str,
     loader_ver: Option<&str>,
 ) -> Result<VersionJson> {
-    // 1. Determine loader version
-    let ver = match loader_ver {
-        Some(v) => v.to_string(),
-        None => latest_version_for_mc(dl, mc).await?,
-    };
+    let (ver, installer_jar, profile, json_template, workdir) =
+        prepare_installer(dl, mc, loader_ver).await?;
     let id = format!("neoforge-{ver}");
     let json_path = cache::version_json_path(&id);
 
-    // Idempotent: return if already installed
     if json_path.exists() {
         let vj: VersionJson = serde_json::from_str(&std::fs::read_to_string(&json_path)?)?;
         ensure_libraries(dl, &vj.libraries).await?;
         return Ok(vj);
     }
 
-    // 2. 下载 installer 并解压蓝图
+    let vanilla_jar = cache::version_jar_path(mc);
+    if !vanilla_jar.exists() {
+        bail!(
+            "vanilla client jar missing: {} (run 'mcv install {mc}' first)",
+            vanilla_jar.display()
+        );
+    }
+
+    run_install_profile(
+        dl,
+        &profile,
+        &installer_jar,
+        &workdir,
+        &cache::version_jar_path(mc),
+        Side::Client,
+    )
+    .await?;
+
+    let vj = json_template;
+    if let Some(parent) = json_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(&json_path, serde_json::to_string_pretty(&vj)?)?;
+    ensure_libraries(dl, &vj.libraries).await?;
+    crate::util::info(format!("installed NeoForge {ver}"));
+    Ok(vj)
+}
+
+/// Install the NeoForge **server** side into `dir`.
+///
+/// Writes a launcher argument file next to the server and returns its path plus the server jar
+/// the profile patched. NeoForge servers are launched through that argument file (the same
+/// contract the official `run.sh` uses), not with `-jar server.jar`.
+pub async fn install_server(
+    dl: &Downloader,
+    dir: &std::path::Path,
+    mc: &str,
+    loader_ver: Option<&str>,
+) -> Result<std::path::PathBuf> {
+    let (ver, installer_jar, profile, _template, workdir) =
+        prepare_installer(dl, mc, loader_ver).await?;
+
+    let server_jar = dir.join("server.jar");
+    if !server_jar.exists() {
+        bail!("vanilla server jar missing: {}", server_jar.display());
+    }
+
+    let patched = run_install_profile(
+        dl,
+        &profile,
+        &installer_jar,
+        &workdir,
+        &server_jar,
+        Side::Server,
+    )
+    .await?;
+
+    // The profile's `serverJarPath` is what FML resolves the game jar from
+    place_server_jar(&patched, mc)?;
+
+    // The processor extracted `<root>/libraries/.../unix_args.txt` with paths relative to the
+    // libraries directory; rewrite them so the file works from the server directory.
+    let args_src = patched
+        .parent()
+        .context("patched jar has no parent directory")?
+        .join(if cfg!(windows) {
+            "win_args.txt"
+        } else {
+            "unix_args.txt"
+        });
+    if !args_src.exists() {
+        bail!(
+            "NeoForge installer did not produce {} (expected next to {})",
+            args_src.display(),
+            patched.display()
+        );
+    }
+    let args_dest = dir.join("neoforge_args.txt");
+    let rewritten = rewrite_args_file(&args_src)?;
+    std::fs::write(&args_dest, rewritten)?;
+    crate::util::info(format!(
+        "NeoForge {ver} server installed (launcher args: {})",
+        args_dest.file_name().unwrap_or_default().to_string_lossy()
+    ));
+    Ok(args_dest)
+}
+
+/// Download the installer and read everything both sides need from it
+async fn prepare_installer(
+    dl: &Downloader,
+    mc: &str,
+    loader_ver: Option<&str>,
+) -> Result<(String, PathBuf, InstallProfile, VersionJson, PathBuf)> {
+    let ver = match loader_ver {
+        Some(v) => v.to_string(),
+        None => latest_version_for_mc(dl, mc).await?,
+    };
     let installer_url =
         format!("{MAVEN_BASE}/net/neoforged/neoforge/{ver}/neoforge-{ver}-installer.jar");
     let workdir = crate::core::paths::cache_dir()
@@ -76,63 +194,61 @@ pub async fn ensure_installed(
         crate::util::info(format!("downloading NeoForge installer {ver}..."));
         dl.download_to(&installer_url, &installer_jar, None).await?;
     }
-
     let profile: InstallProfile = read_zip_json(&installer_jar, "install_profile.json")?;
-    // 校验 mc 版本匹配
-    // (26.x 起 install_profile 无 minecraft 字段校验，靠 installer 本身匹配)
-
-    // 3. 解压模板版本 JSON + 二进制补丁
     let json_template: VersionJson = read_zip_json(&installer_jar, "version.json")?;
-    let binpatch = workdir.join("client.lzma");
-    extract_zip_file(&installer_jar, "data/client.lzma", &binpatch)?;
+    Ok((ver, installer_jar, profile, json_template, workdir))
+}
 
-    // 4. Download everything the installer needs: the processor tools and every library the
-    //    loader will reference (the flat Maven layout published here is what
-    //    ${library_directory} resolves against at launch).
+/// Run the install profile's processor chain for one side.
+///
+/// Returns the patched jar the final binarypatcher step produced.
+async fn run_install_profile(
+    dl: &Downloader,
+    profile: &InstallProfile,
+    installer_jar: &std::path::Path,
+    workdir: &std::path::Path,
+    minecraft_jar: &std::path::Path,
+    side: Side,
+) -> Result<PathBuf> {
+    // Every tool and loader library the profile lists, in the shared cache (the flat Maven
+    // layout published here is what ${library_directory} resolves against later)
     crate::util::info("downloading NeoForge toolchain...");
     ensure_libraries(dl, &profile.libraries).await?;
 
-    let vanilla_jar = cache::version_jar_path(mc);
-    if !vanilla_jar.exists() {
-        bail!(
-            "vanilla client jar missing: {} (run 'mcv install {mc}' first)",
-            vanilla_jar.display()
-        );
-    }
-
-    // 5. Run the install profile's processor chain.
-    //
-    // NeoForge has no single "patch the jar" processor (that is old Forge's
-    // PROCESS_MINECRAFT_JAR). Its installer is a pipeline — installertools, jarsplitter,
-    // AutoRenamingTool, binarypatcher — whose steps consume each other's output, so all of
-    // them have to run, in order, with the `data` section resolved to real paths.
-    let mut vars = resolve_data_vars(&profile, &installer_jar, &workdir)?;
+    let mut vars = resolve_data_vars(profile, installer_jar, workdir, side)?;
     vars.insert("INSTALLER".to_string(), installer_jar.display().to_string());
     vars.insert(
         "MINECRAFT_JAR".to_string(),
-        vanilla_jar.display().to_string(),
+        minecraft_jar.display().to_string(),
     );
     vars.insert(
         "ROOT".to_string(),
         crate::core::paths::cache_dir().display().to_string(),
     );
-    vars.insert("SIDE".to_string(), "client".to_string());
+    vars.insert("SIDE".to_string(), side.name().to_string());
 
     let java = find_installer_java()?;
-    let total = profile.processors.len();
-    if total == 0 {
-        bail!("install_profile contains no processors");
+    let steps: Vec<&Processor> = profile
+        .processors
+        .iter()
+        .filter(|p| p.sides.is_empty() || p.sides.iter().any(|s| s == side.name()))
+        .collect();
+    if steps.is_empty() {
+        bail!(
+            "install_profile contains no processors for the {} side",
+            side.name()
+        );
     }
 
-    for (i, processor) in profile.processors.iter().enumerate() {
-        if !processor.sides.is_empty() && !processor.sides.iter().any(|s| s == "client") {
-            continue;
-        }
+    // NeoForge has no single "patch the jar" processor (that is old Forge's
+    // PROCESS_MINECRAFT_JAR): its installer is a pipeline whose steps consume each other's
+    // output, so all of them have to run, in order.
+    for (i, processor) in steps.iter().enumerate() {
         let tool = find_processor_jar(&profile.libraries, &processor.jar)?;
         crate::util::info(format!(
             "applying NeoForge patch {}/{} ({})...",
             i + 1,
-            total,
+            steps.len(),
             processor.jar
         ));
         let classpath = processor_classpath(&profile.libraries, processor, &tool)?;
@@ -149,36 +265,74 @@ pub async fn ensure_installed(
         for arg in &processor.args {
             cmd.arg(expand_processor_arg(arg, &vars));
         }
-        let status = cmd
-            .status()
+        // The tools are chatty (they dump their whole configuration); keep their output for
+        // the failure path instead of spraying it over the user's terminal.
+        let output = cmd
+            .output()
             .with_context(|| format!("failed to execute NeoForge processor {}", processor.jar))?;
-        if !status.success() {
+        if !output.status.success() {
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            for line in stdout.lines().chain(stderr.lines()) {
+                crate::util::warn(line);
+            }
             bail!(
                 "NeoForge processor {}/{} ({}) exited with {:?}",
                 i + 1,
-                total,
+                steps.len(),
                 processor.jar,
-                status.code()
+                output.status.code()
             );
         }
     }
 
-    // The patched jar is produced by the final binarypatcher step
-    let patched_rel = bracketed_path(&profile.data["PATCHED"].client);
+    let patched_rel = bracketed_path(profile.data["PATCHED"].var(side));
     let patched_jar = cache::library_path(&patched_rel, "");
     if !patched_jar.exists() {
         bail!("patched jar was not produced: {}", patched_jar.display());
     }
+    Ok(patched_jar)
+}
 
-    // 6. Generate version JSON
-    let vj = json_template;
-    if let Some(parent) = json_path.parent() {
+/// Copy the patched server jar to the path the profile's `serverJarPath` names, which is where
+/// FML resolves the game jar from.
+fn place_server_jar(patched: &std::path::Path, mc: &str) -> Result<()> {
+    let dest = crate::core::paths::flat_library_path(&format!(
+        "net/minecraft/server/{mc}/server-{mc}.jar"
+    ));
+    if dest.exists() {
+        return Ok(());
+    }
+    if let Some(parent) = dest.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    std::fs::write(&json_path, serde_json::to_string_pretty(&vj)?)?;
-    ensure_libraries(dl, &vj.libraries).await?;
-    crate::util::info(format!("installed NeoForge {ver}"));
-    Ok(vj)
+    if std::fs::hard_link(patched, &dest).is_err() {
+        std::fs::copy(patched, &dest)?;
+    }
+    Ok(())
+}
+
+/// Rewrite a loader argument file so its `libraries/...` references are absolute: they are
+/// relative to the libraries directory, which is not the server's working directory here.
+fn rewrite_args_file(src: &std::path::Path) -> Result<String> {
+    let libraries = crate::core::paths::libraries_dir();
+    let text = std::fs::read_to_string(src)
+        .with_context(|| format!("failed to read {}", src.display()))?;
+    let mut out = String::with_capacity(text.len() + 1024);
+    for line in text.lines() {
+        if line.starts_with("-DlibraryDirectory=") {
+            out.push_str(&format!("-DlibraryDirectory={}", libraries.display()));
+        } else {
+            out.push_str(&text_replace_libraries(line, &libraries));
+        }
+        out.push('\n');
+    }
+    Ok(out)
+}
+
+/// Replace every `libraries/` path start with the absolute libraries directory
+fn text_replace_libraries(line: &str, libraries: &std::path::Path) -> String {
+    line.replace("libraries/", &format!("{}/", libraries.display()))
 }
 
 /// Resolve the install profile's `data` section into the variables its processors are invoked
@@ -189,10 +343,16 @@ fn resolve_data_vars(
     profile: &InstallProfile,
     installer_jar: &std::path::Path,
     workdir: &std::path::Path,
+    side: Side,
 ) -> Result<BTreeMap<String, String>> {
     let mut vars = BTreeMap::new();
     for (name, entry) in &profile.data {
-        let spec = entry.client.trim();
+        // Entries carry a per-side spec: the server patches a different jar from a different
+        // binary diff, and its intermediates live under net.minecraft:server.
+        let spec = match side {
+            Side::Client => entry.client.trim(),
+            Side::Server => entry.server.as_deref().unwrap_or(&entry.client).trim(),
+        };
         let value = if spec.starts_with('[') && spec.ends_with(']') {
             let rel = crate::mc::manifest::coord_to_path(
                 spec.trim_start_matches('[').trim_end_matches(']'),

@@ -83,7 +83,7 @@ Shared across all instances:
 ### 4.2 Loaders
 
 - **Fabric**: HTTP resolution against Fabric meta; generates patch JSON with KnotClient main class and common libraries.
-- **NeoForge**: Downloads installer jar, extracts binary client patch, and runs installertools to patch vanilla client jar into `minecraft-client-patched`.
+- **NeoForge**: Downloads the installer jar and runs its full install-profile processor chain (installertools, jarsplitter, AutoRenamingTool, binarypatcher) to produce the patched client or server jar. Clients launch through the generated version JSON; servers launch through the `neoforge_args.txt` the same install writes.
 
 ### 4.3 Mod Management & Interactive Search
 

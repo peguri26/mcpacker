@@ -54,17 +54,16 @@ pub async fn init(
     .await?;
 
     // 3. Install the loader
-    if target_loader == "neoforge" {
-        // NeoForge ships no ready-made server jar: its installer has to patch the vanilla one
-        // and write a run script. Failing loudly beats handing back a vanilla server that the
-        // user believes is modded.
-        bail!(
-            "NeoForge dedicated servers are not supported yet: its installer must patch server.jar.\n  \
-             Use '--loader fabric' (mods with a Fabric build) or run the NeoForge installer, which writes run.sh."
-        );
+    if target_loader != "fabric" && target_loader != "none" && target_loader != "neoforge" {
+        bail!("unknown server loader '{target_loader}' (expected: none, fabric, neoforge)");
     }
-    if target_loader != "fabric" && target_loader != "none" {
-        bail!("unknown server loader '{target_loader}' (expected: none, fabric)");
+    if target_loader == "neoforge" {
+        // NeoForge ships no ready-made server jar: its installer patches the vanilla one and
+        // writes the loader argument file the server is launched with.
+        let declared = inst
+            .as_ref()
+            .and_then(|i| i.instance.loader_version.clone());
+        crate::mc::neoforge::install_server(&dl, &dir, concrete_mc, declared.as_deref()).await?;
     }
     if target_loader == "fabric" {
         let loader_version = if let Some(i) = &inst
@@ -157,13 +156,17 @@ pub async fn run_server(memory: String, nogui: bool, jvm_args: Vec<String>) -> R
         );
     }
 
-    // 2. Select server jar to launch
+    // 2. Select what to launch: NeoForge servers start through the loader argument file its
+    //    installer writes (the same contract as the official run.sh), everything else with -jar.
+    let neoforge_args = dir.join("neoforge_args.txt");
     let target_jar = if dir.join("fabric-server-launch.jar").exists() {
         dir.join("fabric-server-launch.jar")
     } else if dir.join("server.jar").exists() {
         dir.join("server.jar")
-    } else {
+    } else if !neoforge_args.exists() {
         bail!("no server jar found in current directory. Run 'mcv server init' first.");
+    } else {
+        neoforge_args.clone()
     };
 
     // 3. Ensure server mods are synced without client-only mods
@@ -176,7 +179,15 @@ pub async fn run_server(memory: String, nogui: bool, jvm_args: Vec<String>) -> R
 
     crate::util::info(format!(
         "starting dedicated server with {} (Java: {})...",
-        target_jar.file_name().unwrap_or_default().to_string_lossy(),
+        if neoforge_args.exists() {
+            "NeoForge loader arguments".to_string()
+        } else {
+            target_jar
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .to_string()
+        },
         java_bin.display()
     ));
 
@@ -189,7 +200,12 @@ pub async fn run_server(memory: String, nogui: bool, jvm_args: Vec<String>) -> R
         cmd.arg(arg);
     }
 
-    cmd.arg("-jar").arg(&target_jar);
+    if neoforge_args.exists() {
+        // The argument file already carries the module path, classpath and main class
+        cmd.arg(format!("@{}", neoforge_args.display()));
+    } else {
+        cmd.arg("-jar").arg(&target_jar);
+    }
 
     if nogui {
         cmd.arg("nogui");
