@@ -93,6 +93,15 @@ pub fn merge(chain: &[VersionJson]) -> Result<Merged> {
         for a in &vj.arguments.game {
             merged.game_args.extend(filter_arg(a));
         }
+        // Legacy versions (1.5.2 through 1.12.2) declare the same information as a single
+        // template string; without it those versions launch with no arguments at all.
+        if vj.arguments.game.is_empty()
+            && let Some(template) = &vj.minecraft_arguments
+        {
+            merged
+                .game_args
+                .extend(template.split_whitespace().map(String::from));
+        }
         for a in &vj.arguments.jvm {
             merged.jvm_args.extend(filter_arg(a));
         }
@@ -326,6 +335,15 @@ pub async fn launch(
         .map(|j| j.major_version)
         .unwrap_or(8);
     let java = crate::java::resolve_java(java_major)?;
+    // Older caches predate the flat layout: publish it for everything already on disk so
+    // loader module paths can resolve without a re-download.
+    for lib in &merged.libraries {
+        if let Some(a) = lib.downloads.as_ref().and_then(|d| d.artifact.as_ref()) {
+            let rel = a.path.clone().unwrap_or_else(|| artifact_path(lib));
+            crate::mc::version::materialize_flat_library(&rel, &a.sha1);
+        }
+    }
+
     let cp = classpath(merged)?;
     let asset_index = merged
         .asset_index
@@ -353,7 +371,12 @@ pub async fn launch(
         "library_directory",
         paths::libraries_dir().display().to_string(),
     );
-    vars.insert("assets_root", paths::assets_dir().display().to_string());
+    // ≤1.6.4 resolves assets by name from a materialised tree; every other version reads the
+    // object store directly. `--assetsDir` must name whichever one this version uses.
+    let assets_root = crate::mc::assets::assets_root_for(&asset_index.id);
+    vars.insert("assets_root", assets_root.display().to_string());
+    // Pre-13w48b template used ${game_assets} for the same thing
+    vars.insert("game_assets", assets_root.display().to_string());
     vars.insert("assets_index_name", asset_index.id.clone());
     vars.insert("game_directory", dir.display().to_string());
     vars.insert("version_name", merged.version_id.clone());
@@ -363,6 +386,14 @@ pub async fn launch(
     vars.insert("launcher_name", "mcv".to_string());
     vars.insert("launcher_version", env!("CARGO_PKG_VERSION").to_string());
     vars.insert("auth_player_name", auth.username.clone());
+    // 13w16a-13w39b passed the session as `token:<accessToken>:<uuid>`
+    vars.insert(
+        "auth_session",
+        format!("token:{}:{}", auth.access_token, auth.uuid),
+    );
+    vars.insert("user_properties", "{}".to_string());
+    vars.insert("profile_properties", "{}".to_string());
+    vars.insert("version_type", merged.kind.clone());
     vars.insert("auth_uuid", auth.uuid.clone());
     vars.insert("auth_access_token", auth.access_token.clone());
     vars.insert("user_type", auth.user_type.clone());
@@ -402,30 +433,16 @@ pub async fn launch(
     for a in &merged.game_args {
         cmd.arg(expand(a, &vars));
     }
-    // 固定参数：新版版本 JSON 的 arguments 自带（展开后已含），老版本缺失时补齐
-    let has_arg = |name: &str| merged.game_args.iter().any(|a| a == name);
-    if !has_arg("--gameDir") {
+    // The version's own template is authoritative: 1.5.2 passes the player name positionally
+    // and 1.21.9 dropped --userType, so only fill in arguments when a version declared none.
+    if merged.game_args.is_empty() {
         cmd.arg("--gameDir").arg(dir);
-    }
-    if !has_arg("--assetsDir") {
-        cmd.arg("--assetsDir").arg(paths::assets_dir());
-    }
-    if !has_arg("--assetIndex") {
+        cmd.arg("--assetsDir").arg(&assets_root);
         cmd.arg("--assetIndex").arg(&asset_index.id);
-    }
-    if !has_arg("--version") {
         cmd.arg("--version").arg(&merged.version_id);
-    }
-    if !has_arg("--accessToken") {
         cmd.arg("--accessToken").arg(&auth.access_token);
-    }
-    if !has_arg("--uuid") {
         cmd.arg("--uuid").arg(&auth.uuid);
-    }
-    if !has_arg("--username") {
         cmd.arg("--username").arg(&auth.username);
-    }
-    if !has_arg("--userType") {
         cmd.arg("--userType").arg(&auth.user_type);
     }
     for a in &inst.launch.game_args {

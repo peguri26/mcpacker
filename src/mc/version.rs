@@ -47,6 +47,7 @@ pub async fn ensure_version(
     }
 
     dl.download_many(jobs).await?;
+    publish_flat_layout(&vj.libraries);
     if let Some(j) = index_job {
         dl.download_to(&j.url, &j.dest, j.sha1.as_deref()).await?;
     }
@@ -77,11 +78,46 @@ pub fn installed_loader_version(mc: &str, loader: &str) -> Option<String> {
     found.pop()
 }
 
-/// Download libraries concurrently after filtering platform rules
+/// Download libraries concurrently after filtering platform rules, then publish the official
+/// flat Maven layout for each one.
 pub async fn ensure_libraries(dl: &Downloader, libs: &[Library]) -> Result<usize> {
     let jobs = library_jobs(libs);
     let done = dl.download_many(jobs).await?;
+    publish_flat_layout(libs);
     Ok(done)
+}
+
+/// Publish the official flat Maven layout for every library that has an artifact on disk.
+pub fn publish_flat_layout(libs: &[Library]) {
+    for lib in libs {
+        if let Some(a) = lib.downloads.as_ref().and_then(|d| d.artifact.as_ref())
+            && !a.url.is_empty()
+        {
+            let rel = a.path.clone().unwrap_or_else(|| maven_path(&lib.name));
+            materialize_flat_library(&rel, &a.sha1);
+        }
+    }
+}
+
+/// Give a library its official `libraries/<path>` location as well as its content bucket.
+///
+/// Forge/NeoForge build their module path from `${library_directory}/<maven path>`, which only
+/// resolves when that exact path exists. A hard link keeps one copy of the bytes; filesystems
+/// without hard links fall back to a copy.
+pub fn materialize_flat_library(rel: &str, sha1: &str) {
+    let bucketed = crate::core::paths::library_path(rel, sha1);
+    let flat = crate::core::paths::flat_library_path(rel);
+    if flat == bucketed || flat.exists() || !bucketed.exists() {
+        return;
+    }
+    if let Some(parent) = flat.parent()
+        && std::fs::create_dir_all(parent).is_err()
+    {
+        return;
+    }
+    if std::fs::hard_link(&bucketed, &flat).is_err() {
+        let _ = std::fs::copy(&bucketed, &flat);
+    }
 }
 
 /// Collect library download jobs (rules checked, native classifiers handled)

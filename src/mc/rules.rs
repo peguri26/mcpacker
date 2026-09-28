@@ -42,8 +42,74 @@ fn os_applies(os: &OsRule) -> bool {
     {
         return false;
     }
-    // os.version 不匹配：忽略（极少使用，官方 launcher 用 JVM 属性匹配）
+    if let Some(pattern) = &os.version
+        && !os_version_matches(pattern)
+    {
+        return false;
+    }
     true
+}
+
+/// `os.version` is a regex tested against `System.getProperty("os.version")`. Only a handful of
+/// release JSONs use it, all of them Windows guards (`^10\.`), so a prefix/anchored matcher is
+/// enough — and on a non-Windows host the `name` check has already rejected the rule.
+fn os_version_matches(pattern: &str) -> bool {
+    match platform_version() {
+        Some(actual) => version_pattern_matches(pattern, actual),
+        // Unknown version: keep the rule applicable rather than dropping its arguments
+        None => true,
+    }
+}
+
+/// The regex subset actually present in version JSONs: an optional `^` anchor, escaped dots and
+/// an optional `$`. Matching is a prefix test about 100% of the time (`^10\.`).
+fn version_pattern_matches(pattern: &str, actual: &str) -> bool {
+    let anchored_end = pattern.ends_with('$');
+    let body = pattern
+        .trim_start_matches('^')
+        .trim_end_matches('$')
+        .replace("\\.", ".");
+    if body.is_empty() {
+        return true;
+    }
+    if anchored_end {
+        actual == body
+    } else {
+        actual.starts_with(&body)
+    }
+}
+
+/// Reported OS version, cached: the only consumer is the Windows guard above.
+fn platform_version() -> Option<&'static str> {
+    use std::sync::OnceLock;
+    static VERSION: OnceLock<Option<String>> = OnceLock::new();
+    VERSION
+        .get_or_init(|| {
+            let (cmd, args): (&str, &[&str]) = if cfg!(target_os = "macos") {
+                ("sw_vers", &["-productVersion"])
+            } else if cfg!(windows) {
+                ("cmd", &["/C", "ver"])
+            } else {
+                ("uname", &["-r"])
+            };
+            let out = std::process::Command::new(cmd).args(args).output().ok()?;
+            let text = String::from_utf8_lossy(&out.stdout);
+            let line = text.lines().next()?.trim();
+            if cfg!(windows) {
+                // "Microsoft Windows [Version 10.0.19045.3693]"
+                let start = line.find('[').map(|i| i + 1).unwrap_or(0);
+                let end = line.rfind(']').unwrap_or(line.len());
+                let inner = line.get(start..end)?;
+                inner
+                    .split_whitespace()
+                    .last()
+                    .map(|v| v.to_string())
+                    .or(Some(inner.to_string()))
+            } else {
+                Some(line.to_string())
+            }
+        })
+        .as_deref()
 }
 
 #[cfg(test)]
@@ -53,6 +119,19 @@ mod tests {
 
     fn rule(j: serde_json::Value) -> Rule {
         serde_json::from_value(j).unwrap()
+    }
+
+    #[test]
+    fn os_version_guard_matches_windows_10_prefix() {
+        // Real rule from 1.13-1.18.2: {"os": {"name": "windows", "version": "^10\\."}}
+        let win10 = "10.0.19045.3693";
+        assert!(version_pattern_matches("^10\\.", win10));
+        assert!(version_pattern_matches("^10\\.0", win10));
+        assert!(!version_pattern_matches("^99\\.", win10));
+        assert!(version_pattern_matches("^10\\.0\\.19045\\.3693$", win10));
+        assert!(!version_pattern_matches("^10\\.0\\.1$", win10));
+        // Unanchored patterns behave as prefixes too
+        assert!(version_pattern_matches("10\\.", win10));
     }
 
     #[test]

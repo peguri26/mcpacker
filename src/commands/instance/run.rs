@@ -93,6 +93,16 @@ pub async fn run(offline: bool, account: Option<&str>, username: Option<&str>) -
         );
     }
     assets::ensure_assets(&dl, &index_path, &asset_index.id).await?;
+    // Legacy indexes are name-keyed (`virtual` / `map_to_resources`): the game reads a real
+    // directory tree, so materialise it from the object store before launching.
+    match assets::materialize_virtual_tree(&index_path, &asset_index.id) {
+        Ok(n) if n > 0 => crate::util::info(format!(
+            "materialized {n} legacy asset entries for index '{}'",
+            asset_index.id
+        )),
+        Ok(_) => {}
+        Err(e) => crate::util::warn(format!("failed to prepare legacy assets: {e:#}")),
+    }
 
     // 5. Launch
     let code = launch::launch(&dl, &merged, &inst, &dir, &cfg, &auth_info).await?;

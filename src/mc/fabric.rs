@@ -92,6 +92,7 @@ pub async fn ensure_installed(
             .main_class
             .or_else(|| Some("net.fabricmc.loader.impl.launch.knot.KnotClient".to_string())),
         arguments: profile.arguments,
+        minecraft_arguments: None,
         asset_index: None,
         assets: None,
         java_version: None,

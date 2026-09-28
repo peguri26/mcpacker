@@ -39,6 +39,10 @@ pub struct VersionJson {
     pub main_class: Option<String>,
     #[serde(default)]
     pub arguments: Arguments,
+    /// Pre-1.13 versions declare their game arguments as one template string instead of the
+    /// structured `arguments.game` list.
+    #[serde(default, rename = "minecraftArguments")]
+    pub minecraft_arguments: Option<String>,
     #[serde(default)]
     pub asset_index: Option<AssetIndexInfo>,
     #[serde(default)]

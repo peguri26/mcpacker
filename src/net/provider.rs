@@ -27,6 +27,16 @@ impl DownloadProvider for Bmclapi {
                 "https://piston-data.mojang.com",
                 "https://bmclapi2.bangbang93.com",
             ),
+            // ≤1.8.9 still points client jars and asset indexes at these two hosts; BMCLAPI
+            // serves both under its root prefix (documented mapping, path preserved).
+            (
+                "https://launcher.mojang.com",
+                "https://bmclapi2.bangbang93.com",
+            ),
+            (
+                "https://launchermeta.mojang.com",
+                "https://bmclapi2.bangbang93.com",
+            ),
             (
                 "https://libraries.minecraft.net",
                 "https://bmclapi2.bangbang93.com/libraries",
@@ -77,6 +87,20 @@ mod tests {
         assert_eq!(
             bmclapi().rewrite("https://piston-meta.mojang.com/mc/game/version_manifest_v2.json"),
             "https://bmclapi2.bangbang93.com/mc/game/version_manifest_v2.json"
+        );
+    }
+
+    /// 1.8.9 and older point at these two hosts, which the mirror serves under its root
+    #[test]
+    fn legacy_launcher_hosts_rewritten() {
+        let p = Bmclapi;
+        assert_eq!(
+            p.rewrite("https://launcher.mojang.com/v1/objects/abc/client.jar"),
+            "https://bmclapi2.bangbang93.com/v1/objects/abc/client.jar"
+        );
+        assert_eq!(
+            p.rewrite("https://launchermeta.mojang.com/v1/packages/abc/1.8.json"),
+            "https://bmclapi2.bangbang93.com/v1/packages/abc/1.8.json"
         );
     }
 

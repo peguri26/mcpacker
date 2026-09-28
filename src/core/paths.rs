@@ -70,6 +70,23 @@ pub fn version_jar_path(id: &str) -> PathBuf {
 /// to climb out of the cache (`../../..`) is reduced to its file name, and a value that is not
 /// a hex hash simply loses the content bucket instead of dictating the directory.
 pub fn library_path(rel: &str, sha1: &str) -> PathBuf {
+    let flat = flat_library_path(rel);
+    if sha1.is_empty() || !crate::util::is_hex_hash(sha1, 12) {
+        return flat;
+    }
+    let dir = flat.parent().unwrap_or(&flat).to_path_buf();
+    match flat.file_name() {
+        Some(name) => dir.join(crate::util::prefix(sha1, 12)).join(name),
+        None => flat,
+    }
+}
+
+/// The official Maven layout for a library: `libraries/<path>`.
+///
+/// The launcher metadata defines `downloads.artifact.path` as relative to the libraries
+/// directory, and loaders reference exactly that layout (`${library_directory}/<path>` in
+/// Forge/NeoForge module paths), so the flat file has to exist alongside our content bucket.
+pub fn flat_library_path(rel: &str) -> PathBuf {
     let file = crate::util::safe_file_name(rel).unwrap_or_else(|| "lib.jar".to_string());
     let dir_rel = rel
         .trim_end_matches(&file)
@@ -79,11 +96,7 @@ pub fn library_path(rel: &str, sha1: &str) -> PathBuf {
     if !dir_rel.split('/').any(|c| c == "..") {
         base.push(&dir_rel);
     }
-    if sha1.is_empty() || !crate::util::is_hex_hash(sha1, 12) {
-        base.join(file)
-    } else {
-        base.join(crate::util::prefix(sha1, 12)).join(file)
-    }
+    base.join(file)
 }
 
 /// 资源对象路径：一律 assets/objects/<hash前2>/<hash>
