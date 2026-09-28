@@ -201,10 +201,20 @@ pub fn parse_coord(name: &str) -> (String, String, String, Option<String>) {
 
 /// 坐标 → maven 相对路径（g:a:v → g/a/v/a-v.jar）
 pub fn maven_path(name: &str) -> String {
-    let (group, artifact, version, classifier) = parse_coord(name);
+    coord_to_path(name)
+}
+
+/// Maven coordinate → repository-relative path, honoring the `@ext` suffix the Forge/NeoForge
+/// install profiles use (`group:artifact:version[:classifier][@ext]`).
+pub fn coord_to_path(name: &str) -> String {
+    let (coord, ext) = match name.rsplit_once('@') {
+        Some((c, e)) if !e.is_empty() && !e.contains(':') => (c, e),
+        _ => (name, "jar"),
+    };
+    let (group, artifact, version, classifier) = parse_coord(coord);
     let file = match classifier {
-        Some(c) => format!("{artifact}-{version}-{c}.jar"),
-        None => format!("{artifact}-{version}.jar"),
+        Some(c) => format!("{artifact}-{version}-{c}.{ext}"),
+        None => format!("{artifact}-{version}.{ext}"),
     };
     format!(
         "{}/{}/{}/{}",
@@ -268,4 +278,29 @@ pub fn classifier_path(rel_coord: &str, classifier: &str) -> String {
         version,
         classifier
     )
+}
+
+#[cfg(test)]
+mod coord_tests {
+    use super::*;
+
+    #[test]
+    fn coord_to_path_handles_classifier_and_extension() {
+        assert_eq!(
+            coord_to_path("net.minecraft:client:1.21.1-20240808.144430:slim"),
+            "net/minecraft/client/1.21.1-20240808.144430/client-1.21.1-20240808.144430-slim.jar"
+        );
+        assert_eq!(
+            coord_to_path("net.neoforged:neoform:1.21.1-20240808.144430:mappings@txt"),
+            "net/neoforged/neoform/1.21.1-20240808.144430/neoform-1.21.1-20240808.144430-mappings.txt"
+        );
+        assert_eq!(
+            coord_to_path("de.siegmar:fastcsv:2.0.0@jar"),
+            "de/siegmar/fastcsv/2.0.0/fastcsv-2.0.0.jar"
+        );
+        assert_eq!(
+            coord_to_path("net.neoforged:neoforge:21.1.1:universal"),
+            "net/neoforged/neoforge/21.1.1/neoforge-21.1.1-universal.jar"
+        );
+    }
 }

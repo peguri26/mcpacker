@@ -34,6 +34,13 @@ struct Processor {
     jar: String,
     #[serde(default)]
     args: Vec<String>,
+    /// Maven coordinates forming the tool's classpath (the tool jar included). The tools are
+    /// not fat jars, so `-jar` alone cannot run them.
+    #[serde(default)]
+    classpath: Vec<String>,
+    /// Which sides this step applies to; empty means both
+    #[serde(default)]
+    sides: Vec<String>,
 }
 
 /// Ensure NeoForge is installed (idempotent): download installer -> run installertools -> generate version JSON
@@ -79,27 +86,12 @@ pub async fn ensure_installed(
     let binpatch = workdir.join("client.lzma");
     extract_zip_file(&installer_jar, "data/client.lzma", &binpatch)?;
 
-    // 4. 下载 processor 依赖（installertools fatjar 等）。
-    //    universal jar（NeoForge 本体）单独下到标准 maven 路径：
-    //    FML 从 -DlibraryDirectory 按坐标加载（GameLocator），不走 sha1 桶
+    // 4. Download everything the installer needs: the processor tools and every library the
+    //    loader will reference (the flat Maven layout published here is what
+    //    ${library_directory} resolves against at launch).
     crate::util::info("downloading NeoForge toolchain...");
-    let mut installer_libs = profile.libraries.clone();
-    if let Some(pos) = installer_libs
-        .iter()
-        .position(|l| l.name.ends_with(":universal"))
-    {
-        let ul = installer_libs.remove(pos);
-        if let Some(d) = &ul.downloads
-            && let Some(a) = &d.artifact
-        {
-            let rel = a.path.clone().unwrap_or_else(|| maven_path(&ul.name));
-            dl.download_to(&a.url, &cache::library_path(&rel, ""), Some(&a.sha1))
-                .await?;
-        }
-    }
-    ensure_libraries(dl, &installer_libs).await?;
+    ensure_libraries(dl, &profile.libraries).await?;
 
-    // 5. 找到 PROCESS_MINECRAFT_JAR processor 并执行
     let vanilla_jar = cache::version_jar_path(mc);
     if !vanilla_jar.exists() {
         bail!(
@@ -107,40 +99,73 @@ pub async fn ensure_installed(
             vanilla_jar.display()
         );
     }
-    let patched_rel = bracketed_path(&profile.data["PATCHED"].client);
-    let patched_jar = cache::library_path(&patched_rel, "");
-    let java = find_installer_java()?;
 
-    let processor = profile
-        .processors
-        .iter()
-        .find(|p| p.args.iter().any(|a| a.contains("PROCESS_MINECRAFT_JAR")))
-        .context("install_profile missing PROCESS_MINECRAFT_JAR processor")?;
-
-    let mut vars = BTreeMap::new();
-    vars.insert("INSTALLER", installer_jar.display().to_string());
-    vars.insert("MINECRAFT_JAR", vanilla_jar.display().to_string());
+    // 5. Run the install profile's processor chain.
+    //
+    // NeoForge has no single "patch the jar" processor (that is old Forge's
+    // PROCESS_MINECRAFT_JAR). Its installer is a pipeline — installertools, jarsplitter,
+    // AutoRenamingTool, binarypatcher — whose steps consume each other's output, so all of
+    // them have to run, in order, with the `data` section resolved to real paths.
+    let mut vars = resolve_data_vars(&profile, &installer_jar, &workdir)?;
+    vars.insert("INSTALLER".to_string(), installer_jar.display().to_string());
     vars.insert(
-        "ROOT",
+        "MINECRAFT_JAR".to_string(),
+        vanilla_jar.display().to_string(),
+    );
+    vars.insert(
+        "ROOT".to_string(),
         crate::core::paths::cache_dir().display().to_string(),
     );
-    vars.insert("PATCHED", patched_jar.display().to_string());
-    vars.insert("BINPATCH", binpatch.display().to_string());
+    vars.insert("SIDE".to_string(), "client".to_string());
 
-    let tool_jar = find_processor_jar(dl, &profile.libraries, &processor.jar)?;
-    crate::util::info("applying NeoForge binary patches to vanilla jar...");
-    let mut cmd = std::process::Command::new(&java);
-    cmd.arg("-jar").arg(&tool_jar);
-    for a in &processor.args {
-        cmd.arg(expand_braces(a, &vars));
+    let java = find_installer_java()?;
+    let total = profile.processors.len();
+    if total == 0 {
+        bail!("install_profile contains no processors");
     }
-    let status = cmd.status().context("failed to execute installertools")?;
-    if !status.success() {
-        bail!(
-            "NeoForge patching failed (installertools exit code {:?})",
-            status.code()
+
+    for (i, processor) in profile.processors.iter().enumerate() {
+        if !processor.sides.is_empty() && !processor.sides.iter().any(|s| s == "client") {
+            continue;
+        }
+        let tool = find_processor_jar(&profile.libraries, &processor.jar)?;
+        crate::util::info(format!(
+            "applying NeoForge patch {}/{} ({})...",
+            i + 1,
+            total,
+            processor.jar
+        ));
+        let classpath = processor_classpath(&profile.libraries, processor, &tool)?;
+        let main = main_class_of(&tool)?;
+        let mut cmd = std::process::Command::new(&java);
+        cmd.arg("-cp").arg(
+            classpath
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect::<Vec<_>>()
+                .join(crate::launch::classpath_separator()),
         );
+        cmd.arg(main);
+        for arg in &processor.args {
+            cmd.arg(expand_processor_arg(arg, &vars));
+        }
+        let status = cmd
+            .status()
+            .with_context(|| format!("failed to execute NeoForge processor {}", processor.jar))?;
+        if !status.success() {
+            bail!(
+                "NeoForge processor {}/{} ({}) exited with {:?}",
+                i + 1,
+                total,
+                processor.jar,
+                status.code()
+            );
+        }
     }
+
+    // The patched jar is produced by the final binarypatcher step
+    let patched_rel = bracketed_path(&profile.data["PATCHED"].client);
+    let patched_jar = cache::library_path(&patched_rel, "");
     if !patched_jar.exists() {
         bail!("patched jar was not produced: {}", patched_jar.display());
     }
@@ -156,6 +181,44 @@ pub async fn ensure_installed(
     Ok(vj)
 }
 
+/// Resolve the install profile's `data` section into the variables its processors are invoked
+/// with. Entries are either Maven coordinates (which name a file in the shared libraries
+/// directory — either downloaded by the `libraries` step or produced by an earlier processor),
+/// literals, or paths inside the installer jar.
+fn resolve_data_vars(
+    profile: &InstallProfile,
+    installer_jar: &std::path::Path,
+    workdir: &std::path::Path,
+) -> Result<BTreeMap<String, String>> {
+    let mut vars = BTreeMap::new();
+    for (name, entry) in &profile.data {
+        let spec = entry.client.trim();
+        let value = if spec.starts_with('[') && spec.ends_with(']') {
+            let rel = crate::mc::manifest::coord_to_path(
+                spec.trim_start_matches('[').trim_end_matches(']'),
+            );
+            let path = crate::core::paths::flat_library_path(&rel);
+            // Processors write these files themselves; the directories have to exist
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            path.display().to_string()
+        } else if spec.len() >= 2 && spec.starts_with('\'') && spec.ends_with('\'') {
+            spec[1..spec.len() - 1].to_string()
+        } else if let Some(rel) = spec.strip_prefix('/') {
+            let file = crate::util::safe_file_name(rel)
+                .with_context(|| format!("installer entry '{spec}' has no usable file name"))?;
+            let dest = workdir.join(file);
+            extract_zip_file(installer_jar, rel, &dest)?;
+            dest.display().to_string()
+        } else {
+            spec.to_string()
+        };
+        vars.insert(name.clone(), value);
+    }
+    Ok(vars)
+}
+
 /// "[net.neoforged:minecraft-client-patched:1.0]" → maven 相对路径
 fn bracketed_path(s: &str) -> String {
     let coord = s.trim_start_matches('[').trim_end_matches(']');
@@ -163,26 +226,58 @@ fn bracketed_path(s: &str) -> String {
 }
 
 /// 找 processor 依赖 jar 的缓存路径（按坐标匹配 install_profile.libraries）
-fn find_processor_jar(dl: &Downloader, libs: &[Library], coord: &str) -> Result<PathBuf> {
-    let _ = dl;
-    let lib = libs
-        .iter()
-        .find(|l| l.name == coord)
-        .with_context(|| format!("install_profile missing tool library {coord}"))?;
-    let d = lib
-        .downloads
-        .as_ref()
-        .context("tool library missing downloads")?;
-    let a = d
-        .artifact
-        .as_ref()
-        .context("tool library missing artifact")?;
+fn find_processor_jar(libs: &[Library], coord: &str) -> Result<PathBuf> {
+    find_processor_jar_opt(libs, coord)
+        .with_context(|| format!("install_profile missing tool library {coord}"))
+}
+
+/// Same lookup, but `None` instead of an error when the entry is absent or not on disk
+fn find_processor_jar_opt(libs: &[Library], coord: &str) -> Option<PathBuf> {
+    // Names in the profile carry an `@ext` suffix the processor list omits
+    let bare = |s: &str| s.split('@').next().unwrap_or(s).to_string();
+    let wanted = bare(coord);
+    let lib = libs.iter().find(|l| bare(&l.name) == wanted)?;
+    let a = lib.downloads.as_ref()?.artifact.as_ref()?;
     let rel = a.path.clone().unwrap_or_else(|| maven_path(&lib.name));
     let p = cache::library_path(&rel, &a.sha1);
-    if !p.exists() {
-        bail!("tool library not downloaded: {}", p.display());
+    p.exists().then_some(p)
+}
+
+/// The classpath a processor tool needs, in the order the profile lists it.
+fn processor_classpath(
+    libs: &[Library],
+    processor: &Processor,
+    tool: &std::path::Path,
+) -> Result<Vec<PathBuf>> {
+    if processor.classpath.is_empty() {
+        return Ok(vec![tool.to_path_buf()]);
     }
-    Ok(p)
+    let mut out = Vec::new();
+    for coord in &processor.classpath {
+        match find_processor_jar_opt(libs, coord) {
+            Some(path) => out.push(path),
+            None => bail!("install_profile classpath entry not available: {coord}"),
+        }
+    }
+    if !out.iter().any(|p| p == tool) {
+        out.push(tool.to_path_buf());
+    }
+    Ok(out)
+}
+
+/// `Main-Class` from a tool jar's manifest
+fn main_class_of(jar: &std::path::Path) -> Result<String> {
+    let file = std::fs::File::open(jar)?;
+    let mut zip = zip::ZipArchive::new(file).context("failed to open processor jar")?;
+    let mut manifest = zip
+        .by_name("META-INF/MANIFEST.MF")
+        .context("processor jar has no manifest")?;
+    let mut text = String::new();
+    std::io::Read::read_to_string(&mut manifest, &mut text)?;
+    text.lines()
+        .find_map(|l| l.strip_prefix("Main-Class:"))
+        .map(|v| v.trim().to_string())
+        .with_context(|| format!("{} declares no Main-Class", jar.display()))
 }
 
 /// Java runtime for installer tools
@@ -199,8 +294,42 @@ fn find_installer_java() -> Result<PathBuf> {
     bail!("Java runtime is required to run NeoForge installer (mcv java install <major>)")
 }
 
+/// Expand a processor argument.
+///
+/// Arguments carry two kinds of indirection: `{VAR}` for the profile's `data` entries, and
+/// `[group:artifact:version@ext]` for an artifact's path in the shared library directory —
+/// the installer resolves the latter before handing the argument to the tool (installertools
+/// itself only understands plain paths).
+fn expand_processor_arg(arg: &str, vars: &BTreeMap<String, String>) -> String {
+    let with_vars = expand_braces(arg, vars);
+    let mut out = String::with_capacity(with_vars.len());
+    let mut rest = with_vars.as_str();
+    while let Some(start) = rest.find('[') {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 1..];
+        match after.find(']') {
+            Some(end) => {
+                let coord = &after[..end];
+                let rel = crate::mc::manifest::coord_to_path(coord);
+                out.push_str(
+                    &crate::core::paths::flat_library_path(&rel)
+                        .display()
+                        .to_string(),
+                );
+                rest = &after[end + 1..];
+            }
+            None => {
+                out.push('[');
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 /// 展开 {VAR} 模板
-fn expand_braces(template: &str, vars: &BTreeMap<&str, String>) -> String {
+fn expand_braces(template: &str, vars: &BTreeMap<String, String>) -> String {
     let mut out = String::with_capacity(template.len());
     let mut rest = template;
     while let Some(start) = rest.find('{') {
