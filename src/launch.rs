@@ -327,6 +327,7 @@ pub async fn launch(
     dir: &Path,
     cfg: &Config,
     auth: &AuthInfo,
+    log_level: crate::logfilter::Level,
 ) -> Result<i32> {
     let natives = ensure_natives(merged)?;
     let java_major = merged
@@ -455,7 +456,39 @@ pub async fn launch(
         java_major,
         java.display()
     ));
-    let status = cmd.status().context("failed to launch Minecraft process")?;
+    // The game's log goes through a level filter; the untruncated log still lands in the
+    // instance's logs/latest.log, so filtering the console loses nothing.
+    cmd.stdout(std::process::Stdio::piped());
+    cmd.stderr(std::process::Stdio::piped());
+    let mut child = cmd.spawn().with_context(|| {
+        format!(
+            "failed to launch Minecraft process (Java: {})",
+            java.display()
+        )
+    })?;
+
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let out_thread = stdout.map(|s| {
+        std::thread::spawn(move || {
+            let mut sink = std::io::stdout();
+            let _ = crate::logfilter::pump(std::io::BufReader::new(s), &mut sink, log_level);
+        })
+    });
+    let err_thread = stderr.map(|s| {
+        std::thread::spawn(move || {
+            let mut sink = std::io::stderr();
+            let _ = crate::logfilter::pump(std::io::BufReader::new(s), &mut sink, log_level);
+        })
+    });
+
+    let status = child.wait().context("failed to launch Minecraft process")?;
+    if let Some(t) = out_thread {
+        let _ = t.join();
+    }
+    if let Some(t) = err_thread {
+        let _ = t.join();
+    }
     Ok(status.code().unwrap_or(1))
 }
 

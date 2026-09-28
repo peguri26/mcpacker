@@ -10,7 +10,12 @@ use crate::mc::assets;
 use crate::net::download::Downloader;
 use crate::util;
 
-pub async fn run(offline: bool, account: Option<&str>, username: Option<&str>) -> Result<()> {
+pub async fn run(
+    offline: bool,
+    account: Option<&str>,
+    username: Option<&str>,
+    log_level: Option<&str>,
+) -> Result<()> {
     if !offline && username.is_some() {
         bail!("--username can only be used with --offline mode");
     }
@@ -19,6 +24,7 @@ pub async fn run(offline: bool, account: Option<&str>, username: Option<&str>) -
 
     let cfg = Config::load()?;
     let dl = Downloader::new(&cfg);
+    let log_level = crate::logfilter::resolve(log_level, &cfg.log_level)?;
 
     // 1. Ensure vanilla version is installed
     let vanilla = crate::mc::version::ensure_version(&dl, &inst.instance.minecraft, None).await?;
@@ -108,7 +114,7 @@ pub async fn run(offline: bool, account: Option<&str>, username: Option<&str>) -
     }
 
     // 5. Launch
-    let code = launch::launch(&dl, &merged, &inst, &dir, &cfg, &auth_info).await?;
+    let code = launch::launch(&dl, &merged, &inst, &dir, &cfg, &auth_info, log_level).await?;
     if code != 0 {
         bail!("game process exited with code {code}");
     }

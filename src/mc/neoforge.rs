@@ -124,13 +124,27 @@ pub async fn install_server(
     dir: &std::path::Path,
     mc: &str,
     loader_ver: Option<&str>,
-) -> Result<std::path::PathBuf> {
+) -> Result<(std::path::PathBuf, String)> {
     let (ver, installer_jar, profile, _template, workdir) =
         prepare_installer(dl, mc, loader_ver).await?;
 
     let server_jar = dir.join("server.jar");
     if !server_jar.exists() {
         bail!("vanilla server jar missing: {}", server_jar.display());
+    }
+
+    let patched_rel = bracketed_path(profile.data["PATCHED"].var(Side::Server));
+    let patched_jar = cache::library_path(&patched_rel, "");
+    let args_dest = dir.join("neoforge_args.txt");
+
+    // Idempotent: the processor chain takes minutes to re-run, and its outputs are already
+    // here once the patched jar and the launcher arguments exist.
+    if patched_jar.exists() && args_dest.exists() {
+        crate::util::info(format!(
+            "NeoForge {ver} server already installed (launcher args: {})",
+            args_dest.file_name().unwrap_or_default().to_string_lossy()
+        ));
+        return Ok((args_dest, ver));
     }
 
     let patched = run_install_profile(
@@ -163,14 +177,13 @@ pub async fn install_server(
             patched.display()
         );
     }
-    let args_dest = dir.join("neoforge_args.txt");
     let rewritten = rewrite_args_file(&args_src)?;
     std::fs::write(&args_dest, rewritten)?;
     crate::util::info(format!(
         "NeoForge {ver} server installed (launcher args: {})",
         args_dest.file_name().unwrap_or_default().to_string_lossy()
     ));
-    Ok(args_dest)
+    Ok((args_dest, ver))
 }
 
 /// Download the installer and read everything both sides need from it

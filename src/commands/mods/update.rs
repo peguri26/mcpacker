@@ -269,7 +269,13 @@ async fn update_loader(dl: &Downloader, dir: &std::path::Path, check: bool) -> R
             ));
             inst.instance.loader_version = Some(latest.clone());
             inst.save(dir)?;
-            crate::mc::neoforge::ensure_installed(dl, mc, Some(&latest)).await?;
+            if dir.join("server.jar").exists() {
+                // A dedicated server directory needs the server side installed (patched server
+                // jar + launcher arguments), not just the client version JSON.
+                crate::mc::neoforge::install_server(dl, dir, mc, Some(&latest)).await?;
+            } else {
+                crate::mc::neoforge::ensure_installed(dl, mc, Some(&latest)).await?;
+            }
             crate::util::info(format!("NeoForge updated to {latest}."));
         }
         other => anyhow::bail!("unknown loader: {other}"),

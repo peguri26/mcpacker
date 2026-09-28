@@ -92,7 +92,7 @@ pub enum Command {
     },
     /// Launch Minecraft
     Run {
-        /// Offline mode (custom username and generated UUID)
+        /// Offline mode (custom username and stable offline UUID)
         #[arg(long)]
         offline: bool,
         /// Use specified account (from 'mcv accounts')
@@ -101,6 +101,10 @@ pub enum Command {
         /// Player username for offline mode
         #[arg(long)]
         username: Option<String>,
+        /// Console log level for the game: off, error, warn, info, debug, trace
+        /// (defaults to the 'log-level' config value)
+        #[arg(long, value_name = "LEVEL")]
+        log_level: Option<String>,
     },
     /// Check or perform updates
     Update {
@@ -245,6 +249,10 @@ pub enum ServerCommand {
         /// Additional JVM arguments
         #[arg(long)]
         jvm_args: Vec<String>,
+        /// Console log level for the server: off, error, warn, info, debug, trace
+        /// (defaults to the 'log-level' config value)
+        #[arg(long, value_name = "LEVEL")]
+        log_level: Option<String>,
     },
     /// Deploy instance configuration & lockfile to a remote server via SSH/SCP
     Deploy {

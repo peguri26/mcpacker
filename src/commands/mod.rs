@@ -20,7 +20,16 @@ pub async fn run(cli: Cli) -> Result<()> {
             offline,
             account,
             username,
-        } => instance::run::run(offline, account.as_deref(), username.as_deref()).await,
+            log_level,
+        } => {
+            instance::run::run(
+                offline,
+                account.as_deref(),
+                username.as_deref(),
+                log_level.as_deref(),
+            )
+            .await
+        }
         Command::Export {
             output,
             include_saves,
@@ -64,7 +73,8 @@ pub async fn run(cli: Cli) -> Result<()> {
                 memory,
                 nogui,
                 jvm_args,
-            } => server::run_server(memory, nogui, jvm_args).await,
+                log_level,
+            } => server::run_server(memory, nogui, jvm_args, log_level).await,
             ServerCommand::Deploy {
                 target,
                 remote_dir,

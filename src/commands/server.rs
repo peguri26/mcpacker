@@ -63,7 +63,10 @@ pub async fn init(
         let declared = inst
             .as_ref()
             .and_then(|i| i.instance.loader_version.clone());
-        crate::mc::neoforge::install_server(&dl, &dir, concrete_mc, declared.as_deref()).await?;
+        let (_, installed) =
+            crate::mc::neoforge::install_server(&dl, &dir, concrete_mc, declared.as_deref())
+                .await?;
+        record_loader_version(&dir, &target_loader, &installed);
     }
     if target_loader == "fabric" {
         let loader_version = if let Some(i) = &inst
@@ -103,6 +106,7 @@ pub async fn init(
         let fabric_dest = dir.join("fabric-server-launch.jar");
         dl.download_to(&fabric_server_url, &fabric_dest, None)
             .await?;
+        record_loader_version(&dir, &target_loader, &loader_version);
     }
 
     // 4. Generate eula.txt and server.properties first. These are independent of mod
@@ -141,7 +145,12 @@ pub async fn init(
     Ok(())
 }
 
-pub async fn run_server(memory: String, nogui: bool, jvm_args: Vec<String>) -> Result<()> {
+pub async fn run_server(
+    memory: String,
+    nogui: bool,
+    jvm_args: Vec<String>,
+    log_level: Option<String>,
+) -> Result<()> {
     let dir = std::env::current_dir()?;
 
     // 1. Check eula.txt
@@ -172,6 +181,7 @@ pub async fn run_server(memory: String, nogui: bool, jvm_args: Vec<String>) -> R
     // 3. Ensure server mods are synced without client-only mods
     let cfg = Config::load()?;
     let dl = Downloader::new(&cfg);
+    let log_level = crate::logfilter::resolve(log_level.as_deref(), &cfg.log_level)?;
     sync_server_mods(&dir, &dl).await?;
 
     // 4. Resolve Java
@@ -211,9 +221,36 @@ pub async fn run_server(memory: String, nogui: bool, jvm_args: Vec<String>) -> R
         cmd.arg("nogui");
     }
 
-    let status = cmd
-        .status()
+    // Filter the server's console the same way the client's is filtered; the full log stays in
+    // logs/latest.log inside the server directory.
+    cmd.stdout(std::process::Stdio::piped());
+    cmd.stderr(std::process::Stdio::piped());
+    let mut child = cmd
+        .spawn()
         .with_context(|| jvm_launch_hint(&java_bin, &target_jar))?;
+
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let out_thread = stdout.map(|s| {
+        std::thread::spawn(move || {
+            let mut sink = std::io::stdout();
+            let _ = crate::logfilter::pump(std::io::BufReader::new(s), &mut sink, log_level);
+        })
+    });
+    let err_thread = stderr.map(|s| {
+        std::thread::spawn(move || {
+            let mut sink = std::io::stderr();
+            let _ = crate::logfilter::pump(std::io::BufReader::new(s), &mut sink, log_level);
+        })
+    });
+
+    let status = child.wait().context("failed to launch server process")?;
+    if let Some(t) = out_thread {
+        let _ = t.join();
+    }
+    if let Some(t) = err_thread {
+        let _ = t.join();
+    }
     if !status.success() {
         bail!("server process exited with code {:?}", status.code());
     }
@@ -518,6 +555,26 @@ fn resolve_server_java(dir: &Path) -> Result<PathBuf> {
         }
     }
     bail!("no suitable Java runtime found to run server. Run 'mcv java install 21'")
+}
+
+/// Remember which loader build this instance is on, so `update --target loader` has something
+/// to compare against and `mcv export` can name the loader in the pack.
+fn record_loader_version(dir: &Path, loader: &str, version: &str) {
+    let Ok(mut inst) = Instance::load(dir) else {
+        return;
+    };
+    let changed =
+        inst.instance.loader != loader || inst.instance.loader_version.as_deref() != Some(version);
+    if !changed {
+        return;
+    }
+    inst.instance.loader = loader.to_string();
+    inst.instance.loader_version = Some(version.to_string());
+    if let Err(e) = inst.save(dir) {
+        crate::util::warn(format!(
+            "failed to record the loader version in mcv.toml: {e:#}"
+        ));
+    }
 }
 
 /// POSIX-quote a value for a remote shell: wrap in single quotes and escape embedded ones.

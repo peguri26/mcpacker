@@ -4,6 +4,7 @@ mod commands;
 mod core;
 mod java;
 mod launch;
+mod logfilter;
 mod mc;
 mod net;
 mod util;

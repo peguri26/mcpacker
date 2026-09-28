@@ -7,6 +7,8 @@ use super::paths;
 
 #[derive(Serialize, Deserialize, Clone)]
 pub struct Config {
+    #[serde(default = "default_log_level")]
+    pub log_level: String,
     #[serde(default)]
     pub curseforge_key: String,
     #[serde(default = "default_mirror")]
@@ -23,6 +25,11 @@ fn default_mirror() -> String {
     "official".to_string()
 }
 
+/// Console level for the game and server processes: everything at or above it is shown
+fn default_log_level() -> String {
+    "info".to_string()
+}
+
 fn default_concurrency() -> usize {
     16
 }
@@ -30,6 +37,7 @@ fn default_concurrency() -> usize {
 impl Default for Config {
     fn default() -> Self {
         Config {
+            log_level: default_log_level(),
             curseforge_key: String::new(),
             mirror: default_mirror(),
             proxy: Vec::new(),
@@ -98,8 +106,17 @@ impl Config {
                 old
             }
             "proxy-url" => std::mem::replace(&mut self.proxy_url, value.to_string()),
+            "log-level" => {
+                if crate::logfilter::Level::parse(value).is_none() {
+                    bail!(
+                        "log-level must be one of: {}",
+                        crate::logfilter::Level::NAMES
+                    );
+                }
+                std::mem::replace(&mut self.log_level, value.to_ascii_lowercase())
+            }
             _ => bail!(
-                "unknown config key: {key} (valid keys: curseforge-key / mirror / proxy / proxy-url / concurrency)"
+                "unknown config key: {key} (valid keys: curseforge-key / mirror / proxy / proxy-url / concurrency / log-level)"
             ),
         };
         self.save()?;
@@ -112,9 +129,10 @@ impl Config {
             "mirror" => self.mirror.clone(),
             "proxy" => self.proxy.join(","),
             "proxy-url" => self.proxy_url.clone(),
+            "log-level" => self.log_level.clone(),
             "concurrency" => self.concurrency.to_string(),
             _ => bail!(
-                "unknown config key: {key} (valid keys: curseforge-key / mirror / proxy / proxy-url / concurrency)"
+                "unknown config key: {key} (valid keys: curseforge-key / mirror / proxy / proxy-url / concurrency / log-level)"
             ),
         };
         Ok(v)

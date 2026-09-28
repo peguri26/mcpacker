@@ -217,14 +217,15 @@ mcv tree -i
 Launch Minecraft game client.
 
 ```bash
-mcv run [--offline] [--account <name>] [--username <name>]
+mcv run [--offline] [--account <name>] [--username <name>] [--log-level <LEVEL>]
 ```
 
 Options:
 
-- `--offline`: Offline mode (custom username and auto-generated UUID v4, skips Microsoft authentication).
+- `--offline`: Offline mode with a custom username and the stable offline UUID derived from it (skips Microsoft authentication).
 - `--account`: Use specified account name (from `mcv accounts`). Defaults to active / most recently used.
 - `--username`: In-game username under offline mode.
+- `--log-level`: Console level for the game's output: `off`, `error`, `warn`, `info` (default), `debug`, `trace`. Lines without a level (JVM warnings, stack traces) are always kept, and the untruncated log still lands in `logs/latest.log`, so filtering the console loses nothing.
 
 Behavior:
 
@@ -409,6 +410,7 @@ Supported keys:
 | `mirror` | Download mirror: `official` or `bmclapi` | `official` |
 | `proxy` | Public proxy endpoints for CurseForge downloads | Built-in |
 | `proxy-url` | HTTP/HTTPS network proxy (unset = use `HTTPS_PROXY`/`ALL_PROXY`, else connect directly) | unset |
+| `log-level` | Console level for `mcv run` / `mcv server run`: `off`, `error`, `warn`, `info`, `debug`, `trace` | `info` |
 ---
 
 ## mcv server
@@ -417,7 +419,7 @@ Manage dedicated headless Minecraft server and remote deployment.
 
 ```bash
 mcv server init [--mc <version>] [--loader <none|fabric|neoforge>] [--agree-eula] [--port <25565>]
-mcv server run [--memory <4G>] [--nogui] [--jvm-args <args>]
+mcv server run [--memory <4G>] [--nogui] [--jvm-args <args>] [--log-level <LEVEL>]
 mcv server deploy <target> [--remote-dir <path>] [--port <ssh-port>] [--identity <key>] [--run] [--memory <4G>]
 mcv server export [-o <path>]
 ```
