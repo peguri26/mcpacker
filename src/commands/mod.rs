@@ -1,23 +1,7 @@
-mod add;
-mod backup;
-mod cache;
-mod config;
-mod doctor;
-mod export;
-mod init;
-mod install;
-mod java;
-mod list;
-mod lock;
-mod login;
-mod remove;
-mod run;
-mod search;
-mod server;
-mod sync;
-mod tree;
-mod update;
-mod verify;
+pub mod instance;
+pub mod mods;
+pub mod server;
+pub mod system;
 
 use anyhow::Result;
 
@@ -27,63 +11,50 @@ use crate::cli::{
 
 pub async fn run(cli: Cli) -> Result<()> {
     match cli.command {
-        Command::Init { name, mc, loader } => init::run(name, mc, loader).await,
-        Command::Install { version, r#type } => install::run(version, r#type.as_deref()).await,
+        // Instance lifecycle
+        Command::Init { name, mc, loader } => instance::init::run(name, mc, loader).await,
+        Command::Install { version, r#type } => {
+            instance::install::run(version, r#type.as_deref()).await
+        }
         Command::Run {
             offline,
             account,
             username,
-        } => run::run(offline, account.as_deref(), username.as_deref()).await,
-        Command::Login => login::login().await,
-        Command::Logout { all, name } => login::logout(all, name.as_deref()).await,
-        Command::Accounts => login::accounts(cli.json).await,
-        Command::Java { command } => match command {
-            JavaCommand::Install { major } => java::install(&major).await,
-            JavaCommand::List => java::list(cli.json).await,
-        },
-        Command::List { command } => match command {
-            Some(ListCommand::Versions) => list::versions(cli.json).await,
-            Some(ListCommand::Instances) => list::instances(cli.json).await,
-            None => list::all(cli.json).await,
-        },
-        Command::Cache { command } => match command {
-            CacheCommand::Dir => cache::dir().await,
-            CacheCommand::Prune { dry_run } => cache::prune(dry_run).await,
-        },
-        Command::Config { command } => match command {
-            ConfigCommand::Get { key } => config::get(&key).await,
-            ConfigCommand::Set { key, value } => config::set(&key, &value).await,
-            ConfigCommand::List => config::list(cli.json).await,
-        },
+        } => instance::run::run(offline, account.as_deref(), username.as_deref()).await,
+        Command::Export {
+            output,
+            include_saves,
+        } => instance::export::run(output.as_deref(), include_saves).await,
+        Command::Backup { output } => instance::backup::run(output.as_deref()).await,
+
+        // Mod management
         Command::Add {
             target,
             r#type,
             no_deps,
             no_save,
-        } => add::run(target, r#type.as_deref(), no_deps, no_save).await,
+        } => mods::add::run(target, r#type.as_deref(), no_deps, no_save).await,
+        Command::Remove { target } => mods::remove::run(&target).await,
+        Command::Lock { update } => mods::lock::run(update.as_deref()).await,
+        Command::Sync => mods::sync::run().await,
+        Command::Update { check, target, all } => {
+            mods::update::run(check, target.as_deref(), all).await
+        }
         Command::Search {
             query,
             limit,
             loader,
             mc,
             plain,
-        } => search::run(query, limit, loader, mc, plain, cli.json).await,
-        Command::Remove { target } => remove::run(&target).await,
-        Command::Lock { update } => lock::run(update.as_deref()).await,
-        Command::Sync => sync::run().await,
+        } => mods::search::run(query, limit, loader, mc, plain, cli.json).await,
         Command::Tree {
             invert,
             depth,
             no_dedupe,
-        } => tree::run(invert, depth, no_dedupe, cli.json).await,
-        Command::Update { check, target, all } => update::run(check, target.as_deref(), all).await,
-        Command::Verify { fix } => verify::run(fix).await,
-        Command::Doctor => doctor::run(cli.json).await,
-        Command::Backup { output } => backup::run(output.as_deref()).await,
-        Command::Export {
-            output,
-            include_saves,
-        } => export::run(output.as_deref(), include_saves).await,
+        } => mods::tree::run(invert, depth, no_dedupe, cli.json).await,
+        Command::Verify { fix } => mods::verify::run(fix).await,
+
+        // Dedicated server
         Command::Server { command } => match command {
             ServerCommand::Init {
                 mc,
@@ -105,9 +76,33 @@ pub async fn run(cli: Cli) -> Result<()> {
                 memory,
             } => server::deploy(target, remote_dir, port, identity, run, memory).await,
             ServerCommand::Export { output } => {
-                let _ = server::export_bundle(output.as_deref()).await?;
+                server::export_bundle(output.as_deref()).await?;
                 Ok(())
             }
         },
+
+        // System & global environment
+        Command::Login => system::login::login().await,
+        Command::Logout { all, name } => system::login::logout(all, name.as_deref()).await,
+        Command::Accounts => system::login::accounts(cli.json).await,
+        Command::Java { command } => match command {
+            JavaCommand::Install { major } => system::java::install(&major).await,
+            JavaCommand::List => system::java::list(cli.json).await,
+        },
+        Command::List { command } => match command {
+            Some(ListCommand::Versions) => system::list::versions(cli.json).await,
+            Some(ListCommand::Instances) => system::list::instances(cli.json).await,
+            None => system::list::all(cli.json).await,
+        },
+        Command::Cache { command } => match command {
+            CacheCommand::Dir => system::cache::dir().await,
+            CacheCommand::Prune { dry_run } => system::cache::prune(dry_run).await,
+        },
+        Command::Config { command } => match command {
+            ConfigCommand::Get { key } => system::config::get(&key).await,
+            ConfigCommand::Set { key, value } => system::config::set(&key, &value).await,
+            ConfigCommand::List => system::config::list(cli.json).await,
+        },
+        Command::Doctor => system::doctor::run(cli.json).await,
     }
 }

@@ -2,7 +2,7 @@ use anyhow::{Context, Result};
 
 use crate::core::config::Config;
 use crate::core::instance::Instance;
-use crate::core::lock::{Lock, LockedMod};
+use crate::core::lock::Lock;
 use crate::net::download::Downloader;
 
 /// Check or perform updates
@@ -33,8 +33,7 @@ pub async fn run(check: bool, target: Option<&str>, all: bool) -> Result<()> {
     if inst.instance.loader == "none" {
         anyhow::bail!("instance has no mod loader configured, no mods to update");
     }
-    let vanilla =
-        crate::commands::install::ensure_version(&dl, &inst.instance.minecraft, None).await?;
+    let vanilla = crate::mc::version::ensure_version(&dl, &inst.instance.minecraft, None).await?;
     let mc_version = vanilla.id.clone();
     let loader = inst.instance.loader.clone();
 
@@ -65,67 +64,37 @@ pub async fn run(check: bool, target: Option<&str>, all: bool) -> Result<()> {
         return Ok(());
     }
 
-    let old_mods = lock.mods.clone();
-    let local_mods: Vec<LockedMod> = old_mods
-        .iter()
-        .filter(|m| m.url.is_empty())
-        .cloned()
-        .collect();
     let bak = dir.join("mcv.lock.bak");
     if lock.mods.iter().any(|m| m.declared) {
         std::fs::copy(dir.join("mcv.lock"), &bak).ok();
         crate::util::info("backed up current lockfile to mcv.lock.bak");
     }
 
-    let mut new_lock = Lock::load_or_new(&dir)?;
-    new_lock.minecraft = lock.minecraft.clone();
-    new_lock.mods.clear();
-    let mut changed = 0usize;
-    for (slug, range) in &inst.dependencies {
-        let resolved = crate::mc::modrinth::resolve(&dl, slug, &loader, &mc_version, range).await?;
-        let mut declared = resolved.declared.clone();
-        declared.declared = true;
-        let old = old_mods.iter().find(|m| m.slug.as_str() == slug);
-        if old.map(|m| m.version_id.as_str()) != Some(declared.version_id.as_str()) {
-            changed += 1;
-            crate::util::info(format!(
-                "updating {}: {} -> {}",
-                declared.name,
-                old.map(|m| m.version_id.as_str()).unwrap_or("new"),
-                declared.version_id
-            ));
-            if let Some(o) = old {
-                let of = dir.join(&o.path).join(&o.filename);
-                if of.exists() {
-                    std::fs::remove_file(&of)?;
-                }
-            }
-            let dest = dir.join(&declared.path).join(&declared.filename);
-            dl.download_to(&declared.url, &dest, Some(&declared.sha1))
-                .await?;
-        }
-        if let Some(existing) = new_lock.mods.iter_mut().find(|e| e.slug == declared.slug) {
-            *existing = declared;
-        } else {
-            new_lock.mods.push(declared);
-        }
-        for t in resolved.transitive {
-            if let Some(existing) = new_lock.mods.iter_mut().find(|e| e.slug == t.slug) {
-                if !existing.declared {
-                    *existing = t;
-                }
-            } else {
-                new_lock.mods.push(t);
-            }
-        }
-    }
-    new_lock.mods.extend(local_mods);
-    if changed == 0 {
+    let plan = crate::mc::modsync::ModSync::plan_update(
+        &dl,
+        &dir,
+        &inst,
+        &lock,
+        None,
+        crate::mc::modsync::SideFilter::All,
+    )
+    .await?;
+
+    if plan.updated_mods == 0 && plan.to_download.is_empty() {
         crate::util::info("all mods are up to date");
         return Ok(());
     }
-    new_lock.save(&dir)?;
-    crate::util::info(format!("updated {changed} mods"));
+
+    let report = crate::mc::modsync::ModSync::apply(&dl, &dir, &plan).await?;
+    let del_note = if report.deleted > 0 {
+        format!(" ({} obsolete files removed)", report.deleted)
+    } else {
+        String::new()
+    };
+    crate::util::info(format!(
+        "updated {} mods ({} files downloaded, {} total active mods){del_note}",
+        plan.updated_mods, report.downloaded, report.target_mod_count
+    ));
     Ok(())
 }
 
@@ -208,7 +177,7 @@ async fn update_mc(dl: &Downloader, dir: &std::path::Path, check: bool) -> Resul
     inst.instance.minecraft = latest_release.clone();
     inst.save(dir)?;
 
-    let vanilla = crate::commands::install::ensure_version(dl, &latest_release, None).await?;
+    let vanilla = crate::mc::version::ensure_version(dl, &latest_release, None).await?;
     crate::util::info(format!("installed Minecraft {}", vanilla.id));
 
     if inst.instance.loader != "none" && !inst.dependencies.is_empty() {
@@ -216,7 +185,7 @@ async fn update_mc(dl: &Downloader, dir: &std::path::Path, check: bool) -> Resul
             "re-resolving dependencies against Minecraft {}...",
             vanilla.id
         ));
-        if let Err(e) = crate::commands::lock::run(None).await {
+        if let Err(e) = crate::commands::mods::lock::run(None).await {
             crate::util::warn(format!(
                 "some mods might not yet be compatible with {latest_release}: {e:#}"
             ));
@@ -238,8 +207,7 @@ async fn update_loader(dl: &Downloader, dir: &std::path::Path, check: bool) -> R
         anyhow::bail!("instance has no mod loader configured (loader = 'none')");
     }
 
-    let vanilla =
-        crate::commands::install::ensure_version(dl, &inst.instance.minecraft, None).await?;
+    let vanilla = crate::mc::version::ensure_version(dl, &inst.instance.minecraft, None).await?;
     let mc = &vanilla.id;
 
     match loader.as_str() {

@@ -5,7 +5,7 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
 /// Instance lockfile mcv.lock (machine-readable)
-#[derive(Serialize, Deserialize, Clone)]
+#[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Lock {
     pub version: u32,
     pub minecraft: MinecraftLock,
@@ -13,7 +13,7 @@ pub struct Lock {
     pub mods: Vec<LockedMod>,
 }
 
-#[derive(Serialize, Deserialize, Clone)]
+#[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct MinecraftLock {
     pub id: String,
     /// SHA-1 checksum of client jar
@@ -21,7 +21,7 @@ pub struct MinecraftLock {
 }
 
 /// A locked mod entry (including transitive dependencies)
-#[derive(Serialize, Deserialize, Clone)]
+#[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct LockedMod {
     pub slug: String,
     pub project_id: String,
@@ -53,6 +53,7 @@ pub fn lock_file(dir: &Path) -> std::path::PathBuf {
 }
 
 impl Lock {
+    #[allow(dead_code)]
     pub fn new(id: &str, sha1: &str) -> Self {
         Lock {
             version: 1,
@@ -78,6 +79,12 @@ impl Lock {
         let text = toml::to_string_pretty(self)?;
         fs::write(lock_file(dir), text).context("failed to write mcv.lock")?;
         Ok(())
+    }
+
+    /// Update Minecraft version ID and client jar SHA-1 without discarding existing mods
+    pub fn update_minecraft(&mut self, id: &str, sha1: &str) {
+        self.minecraft.id = id.to_string();
+        self.minecraft.sha1 = sha1.to_string();
     }
 
     /// Load or create default lock structure

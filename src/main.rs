@@ -1,5 +1,4 @@
 mod auth;
-mod cache;
 mod cli;
 mod commands;
 mod core;
@@ -8,6 +7,8 @@ mod launch;
 mod mc;
 mod net;
 mod util;
+
+pub use crate::core::paths as cache;
 
 use clap::Parser;
 

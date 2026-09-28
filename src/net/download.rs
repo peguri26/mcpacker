@@ -40,7 +40,7 @@ fn resolve_proxy(cfg: &Config) -> Option<String> {
     None
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct Job {
     pub url: String,
     pub dest: PathBuf,

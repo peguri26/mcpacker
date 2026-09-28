@@ -21,8 +21,7 @@ pub async fn run(offline: bool, account: Option<&str>, username: Option<&str>) -
     let dl = Downloader::new(&cfg);
 
     // 1. Ensure vanilla version is installed
-    let vanilla =
-        crate::commands::install::ensure_version(&dl, &inst.instance.minecraft, None).await?;
+    let vanilla = crate::mc::version::ensure_version(&dl, &inst.instance.minecraft, None).await?;
 
     // 1b. Ensure loader is installed
     let root_id = match inst.instance.loader.as_str() {
@@ -55,7 +54,9 @@ pub async fn run(offline: bool, account: Option<&str>, username: Option<&str>) -
         .as_ref()
         .map(|c| c.sha1.clone())
         .unwrap_or_default();
-    Lock::new(&root_id, &client_sha1).save(&dir)?;
+    let mut lock = Lock::load_or_new(&dir)?;
+    lock.update_minecraft(&root_id, &client_sha1);
+    lock.save(&dir)?;
 
     // 3. Account
     let auth_info = if offline {

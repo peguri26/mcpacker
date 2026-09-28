@@ -32,7 +32,7 @@ pub async fn init(
     ));
 
     // 1. Resolve concrete version manifest
-    let vj = crate::commands::install::ensure_version(&dl, &target_mc, None).await?;
+    let vj = crate::mc::version::ensure_version(&dl, &target_mc, None).await?;
     let concrete_mc = &vj.id;
 
     // 2. Download vanilla server.jar
@@ -221,56 +221,15 @@ pub async fn sync_server_mods(dir: &Path, dl: &Downloader) -> Result<usize> {
         Err(_) => return Ok(0),
     };
 
-    let mut jobs = Vec::new();
-    let mut client_only_count = 0usize;
-
-    for m in &lock.mods {
-        if m.side == "client" {
-            client_only_count += 1;
-            // Clean up any client-only mod file from server mods/ folder
-            let dest = dir.join(&m.path).join(&m.filename);
-            if dest.exists() {
-                crate::util::info(format!(
-                    "removing client-only mod from server mods/: {}",
-                    m.filename
-                ));
-                let _ = std::fs::remove_file(&dest);
-            }
-            continue;
-        }
-
-        // Only sync both or server-side mods
-        let dest = dir.join(&m.path).join(&m.filename);
-        let ok = if dest.exists() {
-            crate::util::sha1_file(&dest)? == m.sha1
-        } else {
-            false
-        };
-
-        if !ok && !m.url.is_empty() {
-            jobs.push(crate::net::download::Job {
-                url: m.url.clone(),
-                dest,
-                sha1: Some(m.sha1.clone()),
-            });
-        }
-    }
-
-    if client_only_count > 0 {
-        crate::util::info(format!(
-            "filtered out {client_only_count} client-only mods for dedicated server"
-        ));
-    }
-
-    if !jobs.is_empty() {
-        crate::util::info(format!(
-            "downloading {} server-compatible mods...",
-            jobs.len()
-        ));
-        dl.download_many(jobs).await?;
-    }
-
-    Ok(lock.mods.len() - client_only_count)
+    let plan = crate::mc::modsync::ModSync::plan_sync(
+        dir,
+        &lock,
+        crate::mc::modsync::SideFilter::ServerOnly,
+    )?;
+    let report = crate::mc::modsync::ModSync::apply(dl, dir, &plan).await?;
+    Ok(report
+        .target_mod_count
+        .saturating_sub(report.filtered_client_mods))
 }
 
 /// Export lightweight server bundle archive (toml + lock + config + local mods) without online jars

@@ -1,0 +1,132 @@
+use anyhow::{Context, Result};
+
+use crate::core::paths;
+use crate::mc::manifest::{
+    Artifact, Library, VersionJson, VersionManifest, maven_path, resolve_version,
+};
+use crate::mc::rules::rules_match;
+use crate::net::download::{Downloader, Job};
+
+pub const MANIFEST_URL: &str = "https://piston-meta.mojang.com/mc/game/version_manifest_v2.json";
+
+/// Ensure version is installed into cache (idempotent): manifest -> version JSON -> client jar -> libraries -> asset index
+pub async fn ensure_version(
+    dl: &Downloader,
+    spec: &str,
+    type_filter: Option<&str>,
+) -> Result<VersionJson> {
+    let text = dl.get_text(MANIFEST_URL).await?;
+    let manifest: VersionManifest =
+        serde_json::from_str(&text).context("failed to parse version manifest")?;
+    let v = resolve_version(&manifest, spec, type_filter)?;
+
+    // 1. Version JSON
+    let vj_path = paths::version_json_path(&v.id);
+    dl.download_to(&v.url, &vj_path, Some(&v.sha1)).await?;
+    let vtext = std::fs::read_to_string(&vj_path)?;
+    let vj: VersionJson = serde_json::from_str(&vtext).context("failed to parse version JSON")?;
+
+    // 2. client jar + libraries (rules filtered) + asset index
+    let mut jobs = Vec::new();
+    if let Some(client) = &vj.downloads.client {
+        jobs.push(Job {
+            url: client.url.clone(),
+            dest: paths::version_jar_path(&v.id),
+            sha1: Some(client.sha1.clone()),
+        });
+    }
+    jobs.extend(library_jobs(&vj.libraries));
+
+    let mut index_job: Option<Job> = None;
+    if let Some(ai) = &vj.asset_index {
+        index_job = Some(Job {
+            url: ai.url.clone(),
+            dest: paths::assets_indexes_dir().join(format!("{}.json", ai.id)),
+            sha1: Some(ai.sha1.clone()),
+        });
+    }
+
+    dl.download_many(jobs).await?;
+    if let Some(j) = index_job {
+        dl.download_to(&j.url, &j.dest, j.sha1.as_deref()).await?;
+    }
+    Ok(vj)
+}
+
+/// Download libraries concurrently after filtering platform rules
+pub async fn ensure_libraries(dl: &Downloader, libs: &[Library]) -> Result<usize> {
+    let jobs = library_jobs(libs);
+    let done = dl.download_many(jobs).await?;
+    Ok(done)
+}
+
+/// Collect library download jobs (rules checked, native classifiers handled)
+pub fn library_jobs(libs: &[Library]) -> Vec<Job> {
+    let mut jobs = Vec::new();
+    for lib in libs {
+        if let Some(rules) = &lib.rules
+            && !rules_match(rules)
+        {
+            continue;
+        }
+        if let Some(d) = &lib.downloads {
+            if let Some(a) = &d.artifact {
+                if a.url.is_empty() {
+                    continue; // Local generated file (e.g. NeoForge patched jar)
+                }
+                let rel = a.path.clone().unwrap_or_else(|| maven_path(&lib.name));
+                let sha1 = if a.sha1.is_empty() {
+                    None
+                } else {
+                    Some(a.sha1.clone())
+                };
+                jobs.push(Job {
+                    url: a.url.clone(),
+                    dest: paths::library_path(&rel, &a.sha1),
+                    sha1,
+                });
+            }
+            // Legacy natives format (1.20 and earlier)
+            if let Some(natives) = &lib.natives
+                && let Some(cs) = &d.classifiers
+                && let Some(key) = natives_classifier_key(natives, cs)
+                && let Some(a) = cs.get(&key)
+            {
+                let rel = a
+                    .path
+                    .clone()
+                    .unwrap_or_else(|| crate::mc::manifest::classifier_path(&lib.name, &key));
+                jobs.push(Job {
+                    url: a.url.clone(),
+                    dest: paths::library_path(&rel, &a.sha1),
+                    sha1: Some(a.sha1.clone()),
+                });
+            }
+        } else if let Some(base) = &lib.url {
+            // Legacy library: URL prefix + maven coordinate, no sha1
+            let rel = maven_path(&lib.name);
+            jobs.push(Job {
+                url: format!("{base}{rel}"),
+                dest: paths::library_path(&rel, ""),
+                sha1: None,
+            });
+        }
+    }
+    jobs
+}
+
+/// Legacy natives: pick classifier key for current platform
+pub fn natives_classifier_key(
+    natives: &std::collections::BTreeMap<String, String>,
+    classifiers: &std::collections::BTreeMap<String, Artifact>,
+) -> Option<String> {
+    let base = natives.get(crate::util::mojang_os())?;
+    let with_arch = format!("{base}-{}", crate::util::mojang_arch());
+    if classifiers.contains_key(&with_arch) {
+        Some(with_arch)
+    } else if classifiers.contains_key(base) {
+        Some(base.clone())
+    } else {
+        None
+    }
+}

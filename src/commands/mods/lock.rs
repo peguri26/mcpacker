@@ -16,8 +16,7 @@ pub async fn run(update: Option<&str>) -> Result<()> {
     if inst.instance.loader == "none" {
         anyhow::bail!("instance has no mod loader configured, no mods to lock");
     }
-    let vanilla =
-        crate::commands::install::ensure_version(&dl, &inst.instance.minecraft, None).await?;
+    let vanilla = crate::mc::version::ensure_version(&dl, &inst.instance.minecraft, None).await?;
     let mc_version = vanilla.id.clone();
     let loader = inst.instance.loader.clone();
 

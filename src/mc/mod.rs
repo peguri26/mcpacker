@@ -3,5 +3,7 @@ pub mod fabric;
 pub mod manifest;
 pub mod modpack;
 pub mod modrinth;
+pub mod modsync;
 pub mod neoforge;
 pub mod rules;
+pub mod version;
