@@ -87,18 +87,22 @@ impl Lock {
         self.minecraft.sha1 = sha1.to_string();
     }
 
-    /// Load or create default lock structure
+    /// Load the lock, or start an empty one when the file does not exist yet.
+    ///
+    /// A lock that exists but cannot be read or parsed is an error: treating it as "no lock
+    /// yet" let the next `add`/`update`/`lock` overwrite it, losing entries that exist only
+    /// in the lockfile (local files, `--no-save` adds, modpack installs).
     pub fn load_or_new(dir: &Path) -> Result<Self> {
-        match Self::load(dir) {
-            Ok(l) => Ok(l),
-            Err(_) => Ok(Lock {
+        if !lock_file(dir).exists() {
+            return Ok(Lock {
                 version: 1,
                 minecraft: MinecraftLock {
                     id: String::new(),
                     sha1: String::new(),
                 },
                 mods: Vec::new(),
-            }),
+            });
         }
+        Self::load(dir)
     }
 }

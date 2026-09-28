@@ -13,7 +13,10 @@ pub async fn run(version: String, r#type: Option<&str>) -> Result<()> {
         let dl = Downloader::new(&cfg);
         let dir = std::env::current_dir()?;
         if version.starts_with("http") {
-            let tmp = std::env::temp_dir().join("mcv-pack-download");
+            // Unique per invocation: download_to() reuses an existing file when no hash is
+            // given, so a fixed name would install whatever a previous run left there.
+            let tmp =
+                std::env::temp_dir().join(format!("mcv-pack-{}.download", crate::util::uuid_v4()));
             dl.download_to(&version, &tmp, None).await?;
             return crate::mc::modpack::install_zip(&dl, &dir, &tmp).await;
         }

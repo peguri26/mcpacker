@@ -53,7 +53,19 @@ pub async fn init(
     )
     .await?;
 
-    // 3. Handle loader if Fabric
+    // 3. Install the loader
+    if target_loader == "neoforge" {
+        // NeoForge ships no ready-made server jar: its installer has to patch the vanilla one
+        // and write a run script. Failing loudly beats handing back a vanilla server that the
+        // user believes is modded.
+        bail!(
+            "NeoForge dedicated servers are not supported yet: its installer must patch server.jar.\n  \
+             Use '--loader fabric' (mods with a Fabric build) or run the NeoForge installer, which writes run.sh."
+        );
+    }
+    if target_loader != "fabric" && target_loader != "none" {
+        bail!("unknown server loader '{target_loader}' (expected: none, fabric)");
+    }
     if target_loader == "fabric" {
         let loader_version = if let Some(i) = &inst
             && let Some(lv) = &i.instance.loader_version
@@ -331,7 +343,7 @@ pub async fn deploy(
     }
 
     // 3. Ensure remote directory exists
-    let mkdir_cmd = format!("mkdir -p '{remote_path}'");
+    let mkdir_cmd = format!("mkdir -p {}", shell_quote(&remote_path));
     let mut ssh_mkdir = std::process::Command::new("ssh");
     ssh_mkdir.args(&ssh_args).arg(&ssh_host).arg(&mkdir_cmd);
     let st = ssh_mkdir.status().context("failed to execute ssh mkdir")?;
@@ -354,7 +366,10 @@ pub async fn deploy(
 
     // 5. Unpack on remote host
     let unpack_cmd = format!(
-        "tar -xzf '{remote_path}/.mcv-deploy.tar.gz' -C '{remote_path}' && rm -f '{remote_path}/.mcv-deploy.tar.gz'"
+        "tar -xzf {} -C {} && rm -f {}",
+        shell_quote(&format!("{remote_path}/.mcv-deploy.tar.gz")),
+        shell_quote(&remote_path),
+        shell_quote(&format!("{remote_path}/.mcv-deploy.tar.gz"))
     );
     let mut ssh_unpack = std::process::Command::new("ssh");
     ssh_unpack.args(&ssh_args).arg(&ssh_host).arg(&unpack_cmd);
@@ -373,14 +388,19 @@ pub async fn deploy(
         "deployment complete! Server configuration is ready at {ssh_host}:{remote_path}"
     ));
 
+    let quoted = shell_quote(&remote_path);
     // 6. Optional: start the server on the remote host
     if run_remote {
         crate::util::info("launching server on remote host...");
         // Detached: the server is a long-running process, so it must not hold the ssh
         // session (and the caller's terminal) open. Log and pid files let the user
         // follow it and stop it later.
+        // Quote for the remote shell instead of assuming the path has no apostrophe, and
+        // confirm the pid is alive rather than trusting the subshell to have succeeded.
+        let quoted = shell_quote(&remote_path);
         let remote_run_cmd = format!(
-            "cd '{remote_path}' && mcv server init --agree-eula && (setsid nohup mcv server run --memory {memory} > server.log 2>&1 < /dev/null & echo $! > server.pid) && sleep 1 && echo launched"
+            "cd {quoted} && mcv server init --agree-eula && (setsid nohup mcv server run --memory {memory} > server.log 2>&1 < /dev/null & echo $! > server.pid) && sleep 2 && \
+             if kill -0 \"$(cat server.pid)\" 2>/dev/null; then echo launched; else echo 'remote: server exited immediately'; tail -20 server.log; exit 1; fi"
         );
         let mut ssh_run = std::process::Command::new("ssh");
         ssh_run.args(&ssh_args).arg(&ssh_host).arg(&remote_run_cmd);
@@ -402,7 +422,7 @@ pub async fn deploy(
         }
     } else {
         crate::util::info(format!(
-            "to start the server on remote host, run:\n  ssh {ssh_host} \"cd '{remote_path}' && mcv server init --agree-eula && mcv server run\""
+            "to start the server on remote host, run:\n  ssh {ssh_host} \"cd {quoted} && mcv server init --agree-eula && mcv server run\""
         ));
     }
 
@@ -429,10 +449,15 @@ fn pack_tar_gz(src_dir: &Path, out_file: &Path) -> Result<()> {
         }
     }
 
-    // 2. Pack config/ directory
+    // 2. Pack config/ directory and the server's own settings, so the remote init keeps the
+    //    port/motd this instance was prepared with instead of falling back to defaults.
     let config_dir = src_dir.join("config");
     if config_dir.is_dir() {
         tar.append_dir_all("config", &config_dir)?;
+    }
+    if src_dir.join("server.properties").is_file() {
+        let mut f = File::open(src_dir.join("server.properties"))?;
+        tar.append_file("server.properties", &mut f)?;
     }
 
     // 3. Pack local mods (without download url)
@@ -477,4 +502,9 @@ fn resolve_server_java(dir: &Path) -> Result<PathBuf> {
         }
     }
     bail!("no suitable Java runtime found to run server. Run 'mcv java install 21'")
+}
+
+/// POSIX-quote a value for a remote shell: wrap in single quotes and escape embedded ones.
+fn shell_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
 }

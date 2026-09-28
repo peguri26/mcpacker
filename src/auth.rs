@@ -90,7 +90,18 @@ struct ProfileResp {
 pub fn load_auth() -> Auth {
     let path = paths::auth_file();
     match std::fs::read_to_string(&path) {
-        Ok(text) => serde_json::from_str(&text).unwrap_or_default(),
+        Ok(text) => match serde_json::from_str(&text) {
+            Ok(auth) => auth,
+            Err(e) => {
+                // Do not masquerade as "no accounts": the next save would overwrite every
+                // token in a file we failed to understand.
+                crate::util::warn(format!(
+                    "{} is unreadable ({e}); leaving it untouched. Run 'mcv logout --all' to reset it.",
+                    path.display()
+                ));
+                Auth::default()
+            }
+        },
         Err(_) => Auth::default(),
     }
 }
@@ -101,7 +112,10 @@ pub fn save_auth(auth: &Auth) -> Result<()> {
         std::fs::create_dir_all(dir)?;
     }
     let text = serde_json::to_string_pretty(auth)?;
-    std::fs::write(&path, text).context("failed to write auth.json")?;
+    // Atomic: a crash mid-write must not truncate the file we depend on for every account
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, text).context("failed to write auth.json")?;
+    std::fs::rename(&tmp, &path).context("failed to replace auth.json")?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;

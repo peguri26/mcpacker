@@ -110,9 +110,6 @@ pub enum Command {
         /// Update target
         #[arg(long, value_parser = ["mc", "loader", "mod", "modpack"])]
         target: Option<String>,
-        /// Update all dependencies
-        #[arg(long)]
-        all: bool,
     },
     /// Log in with Microsoft account (device code flow)
     Login,

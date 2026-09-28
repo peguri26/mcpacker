@@ -37,9 +37,7 @@ pub async fn run(cli: Cli) -> Result<()> {
         Command::Remove { target } => mods::remove::run(&target).await,
         Command::Lock { update } => mods::lock::run(update.as_deref()).await,
         Command::Sync => mods::sync::run().await,
-        Command::Update { check, target, all } => {
-            mods::update::run(check, target.as_deref(), all).await
-        }
+        Command::Update { check, target } => mods::update::run(check, target.as_deref()).await,
         Command::Search {
             query,
             limit,

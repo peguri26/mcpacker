@@ -43,7 +43,7 @@ pub async fn ensure_assets(
         }
         let url = format!(
             "https://resources.download.minecraft.net/{}/{}",
-            &obj.hash[..2],
+            crate::util::prefix(&obj.hash, 2),
             obj.hash
         );
         jobs.push(Job {

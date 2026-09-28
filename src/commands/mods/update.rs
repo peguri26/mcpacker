@@ -6,7 +6,7 @@ use crate::core::lock::Lock;
 use crate::net::download::Downloader;
 
 /// Check or perform updates
-pub async fn run(check: bool, target: Option<&str>, all: bool) -> Result<()> {
+pub async fn run(check: bool, target: Option<&str>) -> Result<()> {
     let dir = std::env::current_dir()?;
     let inst = Instance::load(&dir)?;
     let cfg = Config::load()?;
@@ -28,7 +28,6 @@ pub async fn run(check: bool, target: Option<&str>, all: bool) -> Result<()> {
             anyhow::bail!("unknown target: {t} (valid: mc / loader / mod / modpack)")
         }
     }
-    let _ = all;
 
     if inst.instance.loader == "none" {
         anyhow::bail!("instance has no mod loader configured, no mods to update");

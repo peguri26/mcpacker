@@ -6,8 +6,13 @@ use crate::core::instance::Instance;
 
 pub async fn run(name: Option<String>, mc: Option<String>, loader: Option<String>) -> Result<()> {
     let dir = std::env::current_dir()?;
-    if Instance::load(&dir).is_ok() {
-        bail!("current directory is already an mcv instance (mcv.toml exists), will not overwrite");
+    // Presence, not parseability: a half-edited mcv.toml must not be silently replaced.
+    let existing = crate::core::instance::instance_file(&dir);
+    if existing.exists() {
+        bail!(
+            "{} already exists, will not overwrite (edit it, or remove it first)",
+            existing.display()
+        );
     }
     let loader = loader.unwrap_or_else(|| "none".to_string());
     let name = name.unwrap_or_else(|| {

@@ -91,17 +91,17 @@ pub fn merge(chain: &[VersionJson]) -> Result<Merged> {
             merged.asset_index = vj.asset_index.clone();
         }
         for a in &vj.arguments.game {
-            if let Some(s) = filter_arg(a) {
-                merged.game_args.push(s);
-            }
+            merged.game_args.extend(filter_arg(a));
         }
         for a in &vj.arguments.jvm {
-            if let Some(s) = filter_arg(a) {
-                merged.jvm_args.push(s);
-            }
+            merged.jvm_args.extend(filter_arg(a));
         }
         for l in &vj.libraries {
-            if seen.insert(l.name.clone()) {
+            // Dedup on coordinate *and* kind: 1.13-1.18.2 ship the same LWJGL coordinate twice,
+            // the second copy carrying `natives`/`classifiers`. Deduping on the name alone kept
+            // the plain copy and silently dropped every native library.
+            let key = (l.name.clone(), carries_natives(l));
+            if seen.insert(key) {
                 merged.libraries.push(l.clone());
             }
         }
@@ -129,14 +129,27 @@ pub fn merge(chain: &[VersionJson]) -> Result<Merged> {
     Ok(merged)
 }
 
-fn filter_arg(a: &ArgumentValue) -> Option<String> {
+/// Does this library entry carry native binaries (either style)?
+fn carries_natives(l: &Library) -> bool {
+    l.natives.is_some()
+        || l.name.contains(":natives-")
+        || l.downloads
+            .as_ref()
+            .and_then(|d| d.classifiers.as_ref())
+            .is_some()
+}
+
+/// One argument entry can hold several values (the Windows `-Dos.name` / `-Dos.version`
+/// pair in 1.13-1.18.2, for instance). Each becomes its own argv element — joining them with a
+/// space produced a single, silently corrupted JVM property.
+fn filter_arg(a: &ArgumentValue) -> Vec<String> {
     match a {
-        ArgumentValue::Plain(s) => Some(s.clone()),
+        ArgumentValue::Plain(s) => vec![s.clone()],
         ArgumentValue::Ruled { rules, value } => {
             if rules_match(rules) {
-                Some(value.as_vec().join(" "))
+                value.as_vec().into_iter().map(String::from).collect()
             } else {
-                None
+                Vec::new()
             }
         }
     }
@@ -200,10 +213,13 @@ fn ensure_natives(merged: &Merged) -> Result<PathBuf> {
                 jar.display()
             );
         }
-        let out = dir.join(&sha1[..12.min(sha1.len())]);
-        if !out.join("stamp").exists() {
-            extract_jar(&jar, &out, exclude.as_deref())?;
-            std::fs::write(out.join("stamp"), "")?;
+        // Extract flat into `dir`, which is exactly what -Djava.library.path points at:
+        // java.library.path entries are not searched recursively, so a per-hash subdirectory
+        // left every native one level too deep for the JVM to find.
+        let stamp = dir.join(format!(".stamp-{}", crate::util::prefix(&sha1, 12)));
+        if !stamp.exists() {
+            extract_jar(&jar, &dir, exclude.as_deref())?;
+            std::fs::write(&stamp, "")?;
         }
     }
     Ok(dir)
@@ -258,11 +274,17 @@ fn classpath(merged: &Merged) -> Result<String> {
         );
     }
     entries.push(client);
+    entries.dedup();
     Ok(entries
         .iter()
         .map(|p| p.display().to_string())
         .collect::<Vec<_>>()
-        .join(":"))
+        .join(classpath_separator()))
+}
+
+/// The JVM splits `-cp` on the platform path separator: `;` on Windows, `:` elsewhere.
+pub fn classpath_separator() -> &'static str {
+    if cfg!(windows) { ";" } else { ":" }
 }
 
 /// 展开 ${var} 模板；未定义的变量替换为空（官方 launcher 同语义）
@@ -337,6 +359,7 @@ pub async fn launch(
     vars.insert("version_name", merged.version_id.clone());
     vars.insert("natives_directory", natives.display().to_string());
     vars.insert("classpath", cp);
+    vars.insert("classpath_separator", classpath_separator().to_string());
     vars.insert("launcher_name", "mcv".to_string());
     vars.insert("launcher_version", env!("CARGO_PKG_VERSION").to_string());
     vars.insert("auth_player_name", auth.username.clone());
@@ -367,6 +390,11 @@ pub async fn launch(
     }
     if let Some(log) = &merged.logging {
         cmd.arg(expand(&log.argument, &vars));
+    }
+    // User-supplied JVM flags belong to the JVM, which means before the main class: anything
+    // after it is handed to Minecraft, whose argument parser drops unknown options silently.
+    for a in &inst.launch.jvm_args {
+        cmd.arg(expand(a, &vars));
     }
     cmd.arg(format!("-Djava.library.path={}", natives.display()));
     cmd.arg("-cp").arg(expand("${classpath}", &vars));
@@ -400,9 +428,6 @@ pub async fn launch(
     if !has_arg("--userType") {
         cmd.arg("--userType").arg(&auth.user_type);
     }
-    for a in &inst.launch.jvm_args {
-        cmd.arg(a);
-    }
     for a in &inst.launch.game_args {
         cmd.arg(a);
     }
@@ -415,4 +440,77 @@ pub async fn launch(
     ));
     let status = cmd.status().context("failed to launch Minecraft process")?;
     Ok(status.code().unwrap_or(1))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn vj(value: serde_json::Value) -> VersionJson {
+        serde_json::from_value(value).unwrap()
+    }
+
+    /// 1.13-1.18.2 metadata ships the same LWJGL coordinate twice: a plain copy first, then a
+    /// copy carrying `natives`/`classifiers`. Both must survive the merge, and the natives
+    /// variant must reach `native_jars`.
+    #[test]
+    fn merge_keeps_natives_bearing_duplicate_coordinates() {
+        // Keys follow the host so the test exercises the same platform path the launcher does
+        let os = crate::util::mojang_os();
+        let plain = serde_json::json!({
+            "name": "org.lwjgl:lwjgl:3.2.2",
+            "downloads": {"artifact": {"url": "https://x/lwjgl.jar", "sha1": "aa", "size": 1,
+                                       "path": "org/lwjgl/lwjgl/3.2.2/lwjgl-3.2.2.jar"}}
+        });
+        let mut natives_map = serde_json::Map::new();
+        natives_map.insert(os.to_string(), serde_json::json!("natives-test"));
+        let mut classifiers = serde_json::Map::new();
+        classifiers.insert(
+            "natives-test".to_string(),
+            serde_json::json!({"url": "https://x/lwjgl-natives.jar", "sha1": "bb", "size": 1,
+                               "path": "org/lwjgl/lwjgl/3.2.2/lwjgl-3.2.2-natives.jar"}),
+        );
+        let with_natives = serde_json::json!({
+            "name": "org.lwjgl:lwjgl:3.2.2",
+            "natives": serde_json::Value::Object(natives_map),
+            "downloads": {
+                "artifact": {"url": "https://x/lwjgl.jar", "sha1": "aa", "size": 1,
+                             "path": "org/lwjgl/lwjgl/3.2.2/lwjgl-3.2.2.jar"},
+                "classifiers": serde_json::Value::Object(classifiers)
+            }
+        });
+
+        let child = vj(serde_json::json!({
+            "id": "1.16.5",
+            "type": "release",
+            "mainClass": "net.minecraft.client.main.Main",
+            "libraries": [plain, with_natives]
+        }));
+        let merged = merge(&[child]).unwrap();
+
+        assert_eq!(
+            merged
+                .libraries
+                .iter()
+                .filter(|l| l.natives.is_some())
+                .count(),
+            1,
+            "the natives-bearing copy of a duplicated coordinate must be kept"
+        );
+        assert_eq!(
+            merged.native_jars.len(),
+            1,
+            "the platform natives entry must reach native_jars"
+        );
+    }
+
+    #[test]
+    fn classpath_separator_matches_the_platform() {
+        let sep = classpath_separator();
+        if cfg!(windows) {
+            assert_eq!(sep, ";");
+        } else {
+            assert_eq!(sep, ":");
+        }
+    }
 }

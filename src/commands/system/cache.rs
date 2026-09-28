@@ -33,7 +33,7 @@ pub async fn prune(dry_run: bool) -> Result<()> {
     }
 
     // 2. Scan active instances from registry to find referenced versions and libraries
-    let mut reg = InstanceRegistry::load();
+    let mut reg = InstanceRegistry::load()?;
     let active_dirs = reg.active_dirs();
     let mut active_versions = HashSet::new();
 
@@ -57,7 +57,7 @@ pub async fn prune(dry_run: bool) -> Result<()> {
         let mut tmp_files = Vec::new();
         find_tmp_files(&cache_root, &mut tmp_files);
         for tf in tmp_files {
-            if let Ok(meta) = std::fs::metadata(&tf) {
+            if let Ok(meta) = std::fs::symlink_metadata(&tf) {
                 freed_bytes += meta.len();
                 freed_files += 1;
                 if !dry_run {
@@ -88,33 +88,46 @@ pub async fn prune(dry_run: bool) -> Result<()> {
 
 fn dir_size(path: &Path) -> u64 {
     let mut size = 0;
-    if path.is_file() {
-        return std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return 0;
+    };
+    if meta.is_file() {
+        return meta.len();
+    }
+    if meta.file_type().is_symlink() {
+        return 0;
     }
     if let Ok(entries) = std::fs::read_dir(path) {
         for e in entries.flatten() {
-            let p = e.path();
-            if p.is_dir() {
-                size += dir_size(&p);
-            } else if p.is_file() {
-                size += std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
-            }
+            size += dir_size(&e.path());
         }
     }
     size
 }
 
+/// Collect leftover `.tmp` files under the cache.
+///
+/// Uses the directory entry's own type (never `Path::is_dir`, which follows symlinks) so a
+/// symlink planted inside the cache cannot make prune walk out of it and delete files
+/// anywhere the user can write.
 fn find_tmp_files(dir: &Path, out: &mut Vec<PathBuf>) {
-    if let Ok(entries) = std::fs::read_dir(dir) {
-        for e in entries.flatten() {
-            let p = e.path();
-            if p.is_dir() {
-                find_tmp_files(&p, out);
-            } else if p.is_file() {
-                let name = p.file_name().unwrap_or_default().to_string_lossy();
-                if name.ends_with(".tmp") || name.contains(".tmp.") {
-                    out.push(p);
-                }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for e in entries.flatten() {
+        let Ok(kind) = e.file_type() else {
+            continue;
+        };
+        if kind.is_symlink() {
+            continue;
+        }
+        let p = e.path();
+        if kind.is_dir() {
+            find_tmp_files(&p, out);
+        } else if kind.is_file() {
+            let name = p.file_name().unwrap_or_default().to_string_lossy();
+            if name.ends_with(".tmp") || name.contains(".tmp.") {
+                out.push(p);
             }
         }
     }

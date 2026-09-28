@@ -53,6 +53,30 @@ pub async fn ensure_version(
     Ok(vj)
 }
 
+/// The loader build already installed for this Minecraft version, read from the version cache.
+///
+/// `mcv.toml` often leaves the loader unpinned (`mcv run` resolves the newest build), but an
+/// exported pack must name the build the instance actually runs — a `.mrpack` without a loader
+/// dependency imports as a vanilla instance.
+pub fn installed_loader_version(mc: &str, loader: &str) -> Option<String> {
+    let prefix = match loader {
+        "fabric" => format!("{mc}-fabric-loader-"),
+        "neoforge" => "neoforge-".to_string(),
+        _ => return None,
+    };
+    let mut found: Vec<String> = std::fs::read_dir(crate::core::paths::versions_dir())
+        .ok()?
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().to_string();
+            let ver = name.strip_prefix(&prefix)?.to_string();
+            if ver.is_empty() { None } else { Some(ver) }
+        })
+        .collect();
+    found.sort();
+    found.pop()
+}
+
 /// Download libraries concurrently after filtering platform rules
 pub async fn ensure_libraries(dl: &Downloader, libs: &[Library]) -> Result<usize> {
     let jobs = library_jobs(libs);
@@ -128,5 +152,26 @@ pub fn natives_classifier_key(
         Some(base.clone())
     } else {
         None
+    }
+}
+
+/// Newest loader build available for this Minecraft version, queried from the loader's own
+/// metadata service. Last resort for `export`, which otherwise cannot name a loader (and an
+/// unnamed loader means the pack imports as vanilla).
+pub async fn latest_loader_version(dl: &Downloader, mc: &str, loader: &str) -> Option<String> {
+    match loader {
+        "fabric" => {
+            let url = format!("https://meta.fabricmc.net/v2/versions/loader/{mc}");
+            let text = dl.get_text(&url).await.ok()?;
+            let entries: Vec<serde_json::Value> = serde_json::from_str(&text).ok()?;
+            entries
+                .first()
+                .and_then(|e| e["loader"]["version"].as_str())
+                .map(|s| s.to_string())
+        }
+        "neoforge" => crate::mc::neoforge::latest_version_for_mc(dl, mc)
+            .await
+            .ok(),
+        _ => None,
     }
 }

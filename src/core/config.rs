@@ -57,6 +57,12 @@ impl Config {
         }
         let text = toml::to_string_pretty(self)?;
         fs::write(&path, text).context("failed to write config.toml")?;
+        // Holds the CurseForge API key: keep it owner-only, like auth.json
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+        }
         Ok(())
     }
 

@@ -9,7 +9,9 @@ pub async fn run(output: Option<&str>) -> Result<()> {
     let dir = std::env::current_dir()?;
     let inst = Instance::load(&dir)?;
 
-    let name = &inst.instance.name;
+    // The name can come from a downloaded modpack, so it must not steer the write path
+    let name = crate::util::safe_file_name(&inst.instance.name)
+        .unwrap_or_else(|| "mcv-instance".to_string());
     let date = chrono_lite();
 
     let dest: PathBuf = match output {

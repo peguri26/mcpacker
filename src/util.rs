@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context, Result};
 
@@ -84,4 +84,51 @@ pub fn mojang_arch() -> &'static str {
 /// Generate offline random UUID v4 with hyphens
 pub fn uuid_v4() -> String {
     uuid::Uuid::new_v4().to_string()
+}
+
+/// Join a path that came from remote metadata onto a directory mcv owns.
+///
+/// Absolute paths, Windows prefixes and any `..` component are refused: a modpack index,
+/// CurseForge response or mirror payload must never write outside the target directory.
+pub fn safe_join(base: &Path, rel: &str) -> Result<PathBuf> {
+    let candidate = Path::new(rel);
+    if candidate.is_absolute() {
+        anyhow::bail!("refusing absolute path from remote metadata: {rel}");
+    }
+    let mut out = base.to_path_buf();
+    for comp in candidate.components() {
+        match comp {
+            Component::Normal(c) => out.push(c),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                anyhow::bail!("refusing path that escapes the target directory: {rel}");
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Last path component of a remote-provided name, with anything path-like stripped.
+/// Returns `None` for names that carry no usable file name (`""`, `..`, `/`).
+pub fn safe_file_name(name: &str) -> Option<String> {
+    let candidate = Path::new(name.trim_end_matches(['/', '\\']));
+    if candidate.is_absolute() {
+        return None;
+    }
+    let last = candidate.file_name()?.to_str()?.trim();
+    if last.is_empty() || last == "." || last == ".." {
+        return None;
+    }
+    Some(last.to_string())
+}
+
+/// First `n` characters of `s` when that is a char boundary (hashes are hex, but the input
+/// reaches us from remote JSON and a bad value must not panic).
+pub fn prefix(s: &str, n: usize) -> &str {
+    s.get(..n).unwrap_or(s)
+}
+
+/// A hash usable as a path component: ASCII hex of at least `min_len` digits.
+pub fn is_hex_hash(s: &str, min_len: usize) -> bool {
+    s.len() >= min_len && s.bytes().all(|b| b.is_ascii_hexdigit())
 }

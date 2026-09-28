@@ -49,9 +49,9 @@ pub fn natives_dir() -> PathBuf {
 
 /// cache/logging/<version_id>-<sha1_prefix_12>.xml (log4j config)
 pub fn logging_path(version_id: &str, sha1: &str) -> PathBuf {
-    cache_dir()
-        .join("logging")
-        .join(format!("{version_id}-{}", &sha1[..12.min(sha1.len())]))
+    let version = crate::util::safe_file_name(version_id).unwrap_or_else(|| "unknown".to_string());
+    let tag = crate::util::prefix(sha1, 12);
+    cache_dir().join("logging").join(format!("{version}-{tag}"))
 }
 
 /// cache/versions/<id>/<id>.json
@@ -65,22 +65,40 @@ pub fn version_jar_path(id: &str) -> PathBuf {
 }
 
 /// cache/libraries/<rel_path 目录>/<sha1前12>/<filename>
-/// 坐标分桶 + 内容哈希兜底：同坐标不同内容自动分两条记录；sha1 为空 = 本地生成文件（标准路径）
+///
+/// `rel` and `sha1` come from remote metadata, so both are sanitised: a coordinate that tries
+/// to climb out of the cache (`../../..`) is reduced to its file name, and a value that is not
+/// a hex hash simply loses the content bucket instead of dictating the directory.
 pub fn library_path(rel: &str, sha1: &str) -> PathBuf {
-    let file = rel.rsplit('/').next().unwrap_or("lib.jar").to_string();
-    let dir = rel.trim_end_matches(&file).trim_end_matches('/');
-    let base = libraries_dir().join(dir);
-    if sha1.is_empty() {
+    let file = crate::util::safe_file_name(rel).unwrap_or_else(|| "lib.jar".to_string());
+    let dir_rel = rel
+        .trim_end_matches(&file)
+        .trim_end_matches('/')
+        .replace('\\', "/");
+    let mut base = libraries_dir();
+    if !dir_rel.split('/').any(|c| c == "..") {
+        base.push(&dir_rel);
+    }
+    if sha1.is_empty() || !crate::util::is_hex_hash(sha1, 12) {
         base.join(file)
     } else {
-        base.join(&sha1[..12.min(sha1.len())]).join(file)
+        base.join(crate::util::prefix(sha1, 12)).join(file)
     }
 }
 
 /// 资源对象路径：一律 assets/objects/<hash前2>/<hash>
 /// （游戏客户端硬编码 objects/ 目录，virtual 标志与布局无关）
+///
+/// The hash is remote data: a malformed one is routed to an `invalid/` bucket rather than
+/// panicking on a short or non-ASCII string, or escaping the assets directory.
 pub fn asset_object_path(hash: &str) -> PathBuf {
-    assets_dir().join("objects").join(&hash[..2]).join(hash)
+    let objects = assets_dir().join("objects");
+    if !crate::util::is_hex_hash(hash, 2) {
+        return objects
+            .join("invalid")
+            .join(crate::util::safe_file_name(hash).unwrap_or_else(|| "unknown".to_string()));
+    }
+    objects.join(crate::util::prefix(hash, 2)).join(hash)
 }
 
 #[cfg(test)]

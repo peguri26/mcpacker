@@ -18,7 +18,12 @@ pub async fn run(target: String, r#type: Option<&str>, no_deps: bool, no_save: b
     // Local file: copy into corresponding subdir + record in lock (not in toml)
     let p = PathBuf::from(&target);
     if p.exists() {
-        let subdir = r#type.unwrap_or("mods");
+        // The type names are singular on the CLI; Minecraft's directories are plural
+        let subdir = match r#type {
+            Some("resourcepack") | Some("resourcepacks") => "resourcepacks",
+            Some("shader") | Some("shaderpack") | Some("shaderpacks") => "shaderpacks",
+            _ => "mods",
+        };
         let dest = dir.join(subdir).join(
             p.file_name()
                 .context("invalid file name")?
@@ -65,10 +70,16 @@ pub async fn run(target: String, r#type: Option<&str>, no_deps: bool, no_save: b
     )
     .await?;
 
-    // Record in mcv.toml [dependencies] if requested
+    // Record in mcv.toml [dependencies], under the canonical slug: `mcv add AANobbMI` must not
+    // store the project id, or later reachability checks (remove/relock) cannot match the lock.
     if !no_save {
-        inst.dependencies.insert(target.clone(), "*".to_string());
+        let slug = plan.declared_slug.clone().unwrap_or_else(|| target.clone());
+        inst.dependencies.insert(slug.clone(), "*".to_string());
         inst.save(&dir)?;
+        // plan_add marked `declared` before the toml write; keep the lock consistent with it
+        if slug != target {
+            crate::util::info(format!("resolved '{target}' to '{slug}'"));
+        }
     }
 
     let report = ModSync::apply(&dl, &dir, &plan).await?;

@@ -49,12 +49,17 @@ pub fn installed_root(major: i32) -> PathBuf {
 }
 
 /// mcv 管理的 Java 可执行文件路径（mac 是 Contents/Home/bin/java）
+/// Name of the Java launcher on this platform
+pub fn java_exe_name() -> &'static str {
+    if cfg!(windows) { "java.exe" } else { "java" }
+}
+
 pub fn java_bin(root: &Path) -> PathBuf {
-    let mac = root.join("Contents/Home/bin/java");
+    let mac = root.join("Contents/Home/bin").join(java_exe_name());
     if mac.exists() {
         mac
     } else {
-        root.join("bin/java")
+        root.join("bin").join(java_exe_name())
     }
 }
 
@@ -189,7 +194,25 @@ pub fn resolve_java(major: i32) -> Result<PathBuf> {
     if managed_bin.exists() {
         return Ok(managed_bin);
     }
-    if let Some((path, _v)) = detect_system_java() {
+    if let Some((path, detected)) = detect_system_java() {
+        if detected == major {
+            return Ok(path);
+        }
+        if detected < major {
+            // A class-file version mismatch: the game jar cannot even load
+            crate::util::warn(format!(
+                "Java {major} is required, but the newest Java on this system is {detected} ({}).",
+                path.display()
+            ));
+            crate::util::warn(format!(
+                "run 'mcv java install {major}' to get a matching runtime."
+            ));
+            return Ok(path);
+        }
+        crate::util::warn(format!(
+            "this version expects Java {major}; using Java {detected} from {}",
+            path.display()
+        ));
         return Ok(path);
     }
     bail!(
@@ -200,7 +223,7 @@ pub fn resolve_java(major: i32) -> Result<PathBuf> {
 /// 检测系统 Java：JAVA_HOME 优先，其次 PATH 上的 java。返回 (路径, 主版本号)
 pub fn detect_system_java() -> Option<(PathBuf, i32)> {
     if let Ok(jh) = std::env::var("JAVA_HOME") {
-        let p = PathBuf::from(jh).join("bin/java");
+        let p = PathBuf::from(jh).join("bin").join(java_exe_name());
         if p.exists()
             && let Some(v) = probe_version(&p)
         {
@@ -209,8 +232,8 @@ pub fn detect_system_java() -> Option<(PathBuf, i32)> {
     }
     // PATH 上的 java（Unix 风格查找）
     if let Ok(path) = std::env::var("PATH") {
-        for dir in path.split(':') {
-            let cand = PathBuf::from(dir).join("java");
+        for dir in std::env::split_paths(&std::ffi::OsString::from(path)) {
+            let cand = dir.join(java_exe_name());
             if cand.exists()
                 && let Some(v) = probe_version(&cand)
             {

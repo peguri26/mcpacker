@@ -244,9 +244,12 @@ fn build_json_tree(
         r
     };
 
+    // Cycles are possible in a lockfile (two mods declaring each other): without a visited
+    // set the JSON builder recursed until the stack overflowed.
+    let mut visited: HashSet<String> = HashSet::new();
     let nodes: Vec<serde_json::Value> = roots
         .iter()
-        .map(|r| build_json_node(r, &adj, mods, 1, max_depth))
+        .map(|r| build_json_node(r, &adj, mods, 1, max_depth, &mut visited))
         .collect();
 
     serde_json::json!({
@@ -258,21 +261,34 @@ fn build_json_tree(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_json_node(
     slug: &str,
     adj: &HashMap<String, Vec<String>>,
     mods: &HashMap<String, LockedMod>,
     depth: usize,
     max_depth: Option<usize>,
+    visited: &mut HashSet<String>,
 ) -> serde_json::Value {
+    const HARD_DEPTH_LIMIT: usize = 64;
     let m = mods.get(slug);
     let mut children_json = Vec::new();
+    let repeat = !visited.insert(slug.to_string());
 
-    if max_depth.is_none_or(|max| depth < max)
+    if !repeat
+        && depth < HARD_DEPTH_LIMIT
+        && max_depth.is_none_or(|max| depth < max)
         && let Some(children) = adj.get(slug)
     {
         for child in children {
-            children_json.push(build_json_node(child, adj, mods, depth + 1, max_depth));
+            children_json.push(build_json_node(
+                child,
+                adj,
+                mods,
+                depth + 1,
+                max_depth,
+                visited,
+            ));
         }
     }
 
@@ -281,6 +297,8 @@ fn build_json_node(
         "name": m.map(|x| x.name.as_str()).unwrap_or(slug),
         "version_id": m.map(|x| x.version_id.as_str()).unwrap_or(""),
         "filename": m.map(|x| x.filename.as_str()).unwrap_or(""),
+        // Already listed above: the edge exists but the subtree is not repeated
+        "repeat": repeat,
         "dependencies": children_json
     })
 }

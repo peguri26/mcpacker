@@ -21,13 +21,10 @@ pub async fn run(update: Option<&str>) -> Result<()> {
     let loader = inst.instance.loader.clone();
 
     let mut lock = Lock::load_or_new(&dir)?;
-    // 本地文件条目（无下载源）不随声明重建，保留
-    let local_mods: Vec<LockedMod> = lock
-        .mods
-        .iter()
-        .filter(|m| m.url.is_empty())
-        .cloned()
-        .collect();
+    // Entries no declared dependency reaches (modpack installs, local files, --no-save adds)
+    // exist only in the lockfile, so a relock must carry them over instead of rebuilding
+    // from mcv.toml alone.
+    let unmanaged: Vec<LockedMod> = crate::mc::modsync::ModSync::unmanaged_entries(&inst, &lock);
     lock.minecraft.id = mc_version.clone();
     lock.minecraft.sha1 = vanilla
         .downloads
@@ -65,11 +62,22 @@ pub async fn run(update: Option<&str>) -> Result<()> {
             }
         }
     }
-    // 合并本地文件（避免重复）
-    for lm in local_mods {
-        if !lock.mods.iter().any(|m| m.filename == lm.filename) {
-            lock.mods.push(lm);
+    // Carry unmanaged entries over unless the relock produced the same mod itself
+    let mut carried = 0usize;
+    for um in unmanaged {
+        if !lock
+            .mods
+            .iter()
+            .any(|m| m.slug == um.slug || m.filename == um.filename)
+        {
+            lock.mods.push(um);
+            carried += 1;
         }
+    }
+    if carried > 0 {
+        crate::util::info(format!(
+            "kept {carried} entries not declared in mcv.toml (modpack or local files)"
+        ));
     }
 
     lock.save(&dir)?;

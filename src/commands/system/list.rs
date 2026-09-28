@@ -33,7 +33,7 @@ pub async fn versions(json: bool) -> Result<()> {
 }
 
 pub async fn instances(json: bool) -> Result<()> {
-    let mut reg = crate::core::registry::InstanceRegistry::load();
+    let mut reg = crate::core::registry::InstanceRegistry::load()?;
     let dirs = reg.active_dirs();
 
     let mut list = Vec::new();

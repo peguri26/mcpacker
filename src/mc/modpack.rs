@@ -18,10 +18,12 @@ fn parse_modrinth_url(url: &str) -> (String, String) {
     let Some(rest) = url.split("/data/").nth(1) else {
         return (String::new(), String::new());
     };
+    // URL shape: /data/<project_id>/versions/<version_id>/<file>
     let mut parts = rest.split('/');
     let project_id = parts.next().unwrap_or_default().to_string();
+    let _versions_segment = parts.next();
     let version_id = parts
-        .nth(1)
+        .next()
         .unwrap_or_default()
         .split('%')
         .next()
@@ -200,7 +202,14 @@ async fn install_mrpack(dl: &Downloader, dir: &Path, zip_path: &Path) -> Result<
     crate::util::info(format!("modpack: {} {}", idx.name, idx.version_id));
     let loader = match idx.dependencies.keys().find(|k| *k != "minecraft") {
         Some(k) => k.clone(),
-        None => "none".to_string(),
+        None => {
+            // A pack without a loader dependency installs as vanilla: say so instead of
+            // leaving the user to discover that their mods cannot load.
+            crate::util::warn(
+                "index declares no mod loader; importing as a vanilla (loader = none) instance",
+            );
+            "none".to_string()
+        }
     };
     let minecraft = idx
         .dependencies
@@ -221,7 +230,6 @@ async fn install_mrpack(dl: &Downloader, dir: &Path, zip_path: &Path) -> Result<
         minecraft.clone(),
         loader_clean.to_string(),
     );
-    inst.save(dir)?;
     crate::util::info(format!(
         "created instance (mc={minecraft}, loader={loader_clean})"
     ));
@@ -229,7 +237,8 @@ async fn install_mrpack(dl: &Downloader, dir: &Path, zip_path: &Path) -> Result<
     let mut jobs = Vec::new();
     let mut count = 0usize;
     for f in &idx.files {
-        let dest = dir.join(&f.path);
+        let dest = crate::util::safe_join(dir, &f.path)
+            .with_context(|| format!("pack file path '{}' is not a safe relative path", f.path))?;
         if let Some(parent) = dest.parent() {
             std::fs::create_dir_all(parent)?;
         }
@@ -244,6 +253,10 @@ async fn install_mrpack(dl: &Downloader, dir: &Path, zip_path: &Path) -> Result<
     }
     crate::util::info(format!("downloading {count} files..."));
     dl.download_many(jobs).await?;
+
+    // Only now is the instance real: writing mcv.toml first left a half-installed directory
+    // that refused to be re-installed ("already an mcv instance") after a failed download.
+    inst.save(dir)?;
 
     extract_overrides(&mut zip, dir, "overrides")?;
 
@@ -261,6 +274,8 @@ async fn install_mrpack(dl: &Downloader, dir: &Path, zip_path: &Path) -> Result<
             .trim_end_matches('/')
             .to_string();
         let sha1 = f.hashes.get("sha1").cloned().unwrap_or_default();
+        // An index without sha1 is tolerated; carrying Some("") into Job would make the file
+        // permanently "corrupt" for verify/sync.
         let url = f.downloads.first().cloned().unwrap_or_default();
         let (project_id, version_id) = parse_modrinth_url(&url);
         let side = sides
@@ -344,13 +359,18 @@ async fn install_curseforge(dl: &Downloader, dir: &Path, zip_path: &Path) -> Res
     let mut jobs = Vec::new();
     for f in &manifest.files {
         let url = curseforge_download_url(dl, &cfg, f.project_id, f.file_id).await?;
-        let filename = url
+        let fallback = format!("{}-{}.jar", f.project_id, f.file_id);
+        // The URL comes from the CurseForge API (or a configured proxy): decode first, then
+        // keep only the last path component so `%2F..%2F` cannot steer the write path.
+        let decoded = url
             .rsplit('/')
             .next()
-            .filter(|s| s.ends_with(".jar"))
             .map(percent_decode)
-            .unwrap_or_else(|| format!("{}-{}.jar", f.project_id, f.file_id));
-        let dest = dir.join("mods").join(filename);
+            .unwrap_or_default();
+        let filename = crate::util::safe_file_name(&decoded)
+            .filter(|n| n.ends_with(".jar"))
+            .unwrap_or_else(|| fallback.clone());
+        let dest = crate::util::safe_join(&dir.join("mods"), &filename)?;
         jobs.push(Job {
             url,
             dest,
@@ -483,7 +503,13 @@ fn extract_overrides(
         if rel.is_empty() || entry.is_dir() {
             continue;
         }
-        let out = dest.join(rel);
+        let out = match crate::util::safe_join(dest, rel) {
+            Ok(p) => p,
+            Err(e) => {
+                crate::util::warn(format!("skipping unsafe archive entry '{name}': {e:#}"));
+                continue;
+            }
+        };
         if let Some(p) = out.parent() {
             std::fs::create_dir_all(p)?;
         }
@@ -495,4 +521,26 @@ fn extract_overrides(
         crate::util::info(format!("extracted overrides ({extracted} files)"));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn modrinth_url_splits_project_and_version() {
+        let (pid, vid) = parse_modrinth_url(
+            "https://cdn.modrinth.com/data/AANobbMI/versions/VERSIONID456/foo.jar",
+        );
+        assert_eq!(pid, "AANobbMI");
+        assert_eq!(vid, "VERSIONID456", "version_id must not be the file name");
+    }
+
+    #[test]
+    fn modrinth_url_tolerates_foreign_urls() {
+        assert_eq!(
+            parse_modrinth_url("https://example.com/x.jar"),
+            (String::new(), String::new())
+        );
+    }
 }

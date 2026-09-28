@@ -110,6 +110,7 @@ pub async fn run(
     }
 
     let total = chosen.len();
+    let mut failures: Vec<String> = Vec::new();
     for (i, slug) in chosen.iter().enumerate() {
         if total > 1 {
             util::info(format!("installing {slug} ({}/{total})...", i + 1));
@@ -118,7 +119,15 @@ pub async fn run(
         }
         if let Err(e) = crate::commands::mods::add::run(slug.clone(), None, false, false).await {
             util::warn(format!("failed to install {slug}: {e:#}"));
+            failures.push(slug.clone());
         }
+    }
+    if !failures.is_empty() {
+        anyhow::bail!(
+            "{} of {total} mods failed to install: {}",
+            failures.len(),
+            failures.join(", ")
+        );
     }
 
     Ok(())

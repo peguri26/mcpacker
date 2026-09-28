@@ -251,14 +251,16 @@ mcv run --account AltAccount
 Check or perform updates for mods and modpacks.
 
 ```bash
-mcv update [--check] [--target <mod|modpack>] [--all]
+mcv update [--check] [--target <mc|loader|mod|modpack>]
 ```
 
 Behavior:
 
-- `--check`: Default check mode, reports available newer versions without modifying files.
-- `mcv update`: Upgrades declared mods to latest versions within declared ranges. Automatically backs up existing lockfile to `mcv.lock.bak`.
-- `mcv update --target modpack`: Checks and prompts update for Modrinth modpack.
+- `--check`: Reports available newer versions without modifying files.
+- `mcv update`: Upgrades every declared mod to the latest version within its range. Backs up the lockfile to `mcv.lock.bak` first.
+- `mcv update --target mc`: Moves the instance to the latest Minecraft release, then re-resolves the declared mods.
+- `mcv update --target loader`: Bumps the loader (Fabric/NeoForge) to the newest build for this Minecraft version.
+- `mcv update --target modpack`: Checks whether the installed Modrinth modpack has a newer release.
 
 ---
 
@@ -316,8 +318,9 @@ Verify file integrity against `mcv.lock`.
 mcv verify [--fix]
 ```
 
-- Checks SHA-1 hashes of all installed mods and assets.
-- `--fix`: Automatically re-downloads any corrupted or missing files.
+- Checks SHA-1 hashes of every file recorded in the lock, including local files (which carry no hash and are only checked for existence).
+- `--fix`: Re-downloads corrupted or missing files.
+- Exits non-zero when anything fails verification, so it can gate CI. Local files that cannot be repaired always fail.
 
 ---
 
@@ -340,11 +343,14 @@ Diagnostic checks:
 
 ## mcv backup
 
-Backup world saves into a zip archive.
+Back up world saves plus instance configuration (`mcv.toml`, `mcv.lock`, `options.txt`, `config/`) into a zip archive.
 
 ```bash
-mcv backup [--output <path>]
+mcv backup [--output <path.zip | dir>]
 ```
+
+- Instances without worlds yet are still backed up (configuration only) with a warning.
+- `--output` accepts either a file path or a directory; the default is `~/mcv-backups/<name>-<YYYYMMDD>.zip`.
 
 ---
 
@@ -409,18 +415,19 @@ Supported keys:
 Manage dedicated headless Minecraft server and remote deployment.
 
 ```bash
-mcv server init [--mc <version>] [--loader <none|fabric|neoforge>] [--agree-eula] [--port <25565>]
+mcv server init [--mc <version>] [--loader <none|fabric>] [--agree-eula] [--port <25565>]
 mcv server run [--memory <4G>] [--nogui] [--jvm-args <args>]
-mcv server deploy <target> [--remote-dir <path>] [-p <port>] [-i <key>] [--run]
+mcv server deploy <target> [--remote-dir <path>] [--port <ssh-port>] [--identity <key>] [--run] [--memory <4G>]
 mcv server export [-o <path>]
 ```
 
 Subcommands:
 
-- `init`: Downloads official vanilla `server.jar` from Mojang manifest (and Fabric server launcher if `--loader fabric`). Automatically filters out client-only mods. Generates `eula.txt` and default `server.properties`.
+- `init`: Downloads the official vanilla `server.jar` from the Mojang manifest (plus the Fabric server launcher when `--loader fabric`). Automatically filters out client-only mods. Generates `eula.txt` and `server.properties` (an existing `server.properties` is kept as-is).
+  `--loader neoforge` is rejected: NeoForge ships no ready-made server jar, its installer has to patch the vanilla one.
 - `run`: Spawns the dedicated server with specified memory allocation in headless mode. Automatically ensures client-only mods (like Sodium/Iris) are excluded from server `mods/`.
-- `deploy`: Seamlessly synchronizes `mcv.toml`, `mcv.lock`, and `config/` to a remote Linux server via SSH/SCP. No bulky jar files are uploaded (the remote server downloads server-compatible mods directly). Optionally launches server on the remote host with `--run`.
-- `export`: Exports a lightweight server deployment archive (`<name>-server.tar.gz`, typically only a few hundred KB) containing configurations, lockfile, and local mods for manual server deployment.
+- `deploy`: Synchronizes `mcv.toml`, `mcv.lock`, `config/`, `server.properties` and local mods to a remote Linux server over SSH/SCP. No bulky jars are uploaded — the remote server downloads the mods it needs itself. `--port` is the **SSH** port (not the Minecraft port, which comes from `server.properties`). With `--run` the remote server is started detached (`setsid nohup`), logging to `server.log` with its pid in `server.pid`, and the pid is checked before reporting success.
+- `export`: Writes a lightweight server deployment archive (`<name>-server.tar.gz`, a few hundred KB) with the configuration, lockfile, `server.properties` and local mods — every public jar is left for the server to fetch.
 
 Examples:
 

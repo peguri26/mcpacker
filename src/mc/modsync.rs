@@ -17,11 +17,41 @@ pub enum SideFilter {
     ServerOnly,
 }
 
+/// Whether a lock entry's file is present and matches its recorded hash.
+///
+/// An entry without a hash (a local file, or a pack index that omitted `sha1`) can only be
+/// checked for existence — passing `Some("")` to a downloader would make it permanently
+/// "corrupt", and reporting it as verified would be a lie.
+fn entry_file_ok(dest: &Path, m: &crate::core::lock::LockedMod) -> bool {
+    if !dest.exists() {
+        return false;
+    }
+    if m.sha1.trim().is_empty() {
+        return true;
+    }
+    util::sha1_file(dest).map(|s| s == m.sha1).unwrap_or(false)
+}
+
+/// A download job for a lock entry, dropping an empty hash instead of demanding it.
+fn entry_job(m: &crate::core::lock::LockedMod, dest: PathBuf) -> Job {
+    Job {
+        url: m.url.clone(),
+        dest,
+        sha1: if m.sha1.trim().is_empty() {
+            None
+        } else {
+            Some(m.sha1.clone())
+        },
+    }
+}
+
 /// A declarative, side-effect-free specification of changes required to synchronize an instance.
 #[derive(Debug, Clone)]
 pub struct SyncPlan {
     /// Artifacts that need to be downloaded
     pub to_download: Vec<Job>,
+    /// Files that are missing or corrupt but have no download URL, so nothing can repair them
+    pub unrepairable: Vec<String>,
     /// Obsolete / superseded / client-only files to delete from disk
     pub to_delete: Vec<PathBuf>,
     /// The resulting Lockfile that will be saved on apply
@@ -35,6 +65,9 @@ pub struct SyncPlan {
     /// Newly added mods
     #[allow(dead_code)]
     pub added_mods: usize,
+    /// The canonical project slug a `plan_add` resolved to (the user may have passed a project
+    /// id or alias), so callers can record a name that later reachability checks recognise.
+    pub declared_slug: Option<String>,
 }
 
 /// Execution summary returned by ModSync::apply
@@ -55,6 +88,7 @@ impl ModSync {
     /// or corrupt files for download, and prunes client-only mods when targeting a server.
     pub fn plan_sync(dir: &Path, lock: &Lock, side_filter: SideFilter) -> Result<SyncPlan> {
         let mut to_download = Vec::new();
+        let mut unrepairable = Vec::new();
         let mut to_delete = Vec::new();
         let mut filtered_client_mods = 0usize;
 
@@ -71,63 +105,76 @@ impl ModSync {
             }
 
             // For both or server mods: check existence and SHA-1
-            let ok = if dest.exists() {
-                util::sha1_file(&dest).map(|s| s == m.sha1).unwrap_or(false)
+            if entry_file_ok(&dest, m) {
+                continue;
+            }
+            if m.url.is_empty() {
+                unrepairable.push(m.filename.clone());
             } else {
-                false
-            };
-
-            if !ok && !m.url.is_empty() {
-                to_download.push(Job {
-                    url: m.url.clone(),
-                    dest,
-                    sha1: Some(m.sha1.clone()),
-                });
+                to_download.push(entry_job(m, dest));
             }
         }
 
         Ok(SyncPlan {
             to_download,
+            unrepairable,
             to_delete,
             target_lock: lock.clone(),
             filtered_client_mods,
             pruned_orphans: 0,
             updated_mods: 0,
             added_mods: 0,
+            declared_slug: None,
         })
     }
 
-    /// Plan mod removal and garbage-collect any orphaned transitive dependencies.
+    /// Plan mod removal and garbage-collect the orphaned transitive dependencies it owned.
     ///
-    /// Computes transitive reachability from the remaining declared dependencies in
-    /// `inst.dependencies`. Any locked mod that is no longer reachable from any root
-    /// declared dependency is marked as an orphan, scheduled for deletion, and removed
-    /// from the lockfile.
+    /// Only the *dependency cone of the removed mod* is eligible for pruning: every entry that
+    /// the removed mod could not have brought in is treated as a root and left alone. That keeps
+    /// entries the lock cannot re-derive — modpack installs (nothing is declared in `mcv.toml`),
+    /// `add --no-save` mods, and locks written before dependency edges existed — from being
+    /// mistaken for orphans, while still cascading when the removed mod's subtree becomes
+    /// unreachable.
     pub fn plan_remove(
         dir: &Path,
         inst: &Instance,
         lock: &Lock,
         removed_slug: &str,
     ) -> Result<SyncPlan> {
-        let mut to_delete = Vec::new();
-        let mut target_lock = lock.clone();
-
-        // 1. Compute reachability from remaining declared dependencies
-        let mut reachable: HashSet<String> = HashSet::new();
-        let mut queue: Vec<String> = inst
-            .dependencies
-            .keys()
-            .filter(|s| s.as_str() != removed_slug)
-            .cloned()
-            .collect();
-
-        // Map for fast dependency graph lookup
         let mod_deps: HashMap<String, Vec<String>> = lock
             .mods
             .iter()
             .map(|m| (m.slug.clone(), m.dependencies.clone()))
             .collect();
 
+        // 1. Everything the removed mod can reach (itself included)
+        let mut cone: HashSet<String> = HashSet::new();
+        let mut stack = vec![removed_slug.to_string()];
+        while let Some(slug) = stack.pop() {
+            if cone.insert(slug.clone())
+                && let Some(deps) = mod_deps.get(&slug)
+            {
+                stack.extend(deps.iter().cloned());
+            }
+        }
+
+        // 2. Roots: the remaining declared dependencies, plus every entry outside the cone
+        //    (unmanaged entries are roots by construction — the lock is their only home).
+        let mut queue: Vec<String> = inst
+            .dependencies
+            .keys()
+            .filter(|s| s.as_str() != removed_slug)
+            .cloned()
+            .collect();
+        queue.extend(
+            lock.mods
+                .iter()
+                .filter(|m| !cone.contains(&m.slug))
+                .map(|m| m.slug.clone()),
+        );
+
+        let mut reachable: HashSet<String> = HashSet::new();
         while let Some(slug) = queue.pop() {
             if reachable.insert(slug.clone())
                 && let Some(deps) = mod_deps.get(&slug)
@@ -140,44 +187,100 @@ impl ModSync {
             }
         }
 
-        // 2. Identify orphaned mods: anything in lock that is not reachable
+        // 3. Delete the removed mod and any cone member that nothing else still needs
+        let mut to_delete = Vec::new();
         let mut pruned_orphans = 0usize;
-        let mut remaining_mods = Vec::new();
+        let mut remaining_mods: Vec<crate::core::lock::LockedMod> = Vec::new();
+        let mut dropped: HashSet<String> = HashSet::new();
+        dropped.insert(removed_slug.to_string());
 
         for m in &lock.mods {
             if m.slug == removed_slug {
-                // The explicitly removed mod
                 let f = dir.join(&m.path).join(&m.filename);
                 if f.exists() {
                     to_delete.push(f);
                 }
                 continue;
             }
-
-            if reachable.contains(&m.slug) || (m.url.is_empty() && !m.declared) {
-                // Still reachable, or unmanaged local mod
+            if reachable.contains(&m.slug) || !cone.contains(&m.slug) {
                 remaining_mods.push(m.clone());
             } else {
-                // Orphaned transitive dependency
                 let f = dir.join(&m.path).join(&m.filename);
                 if f.exists() {
                     to_delete.push(f);
                 }
+                dropped.insert(m.slug.clone());
                 pruned_orphans += 1;
             }
         }
 
-        target_lock.mods = remaining_mods;
+        // 4. Drop dangling edges so a later `update` does not silently reinstall them, and say
+        //    so when a mod the user is keeping loses a dependency it declared.
+        for m in &mut remaining_mods {
+            if m.dependencies.iter().any(|d| dropped.contains(d)) {
+                let lost: Vec<String> = m
+                    .dependencies
+                    .iter()
+                    .filter(|d| dropped.contains(*d))
+                    .cloned()
+                    .collect();
+                for dep in &lost {
+                    if *dep == removed_slug {
+                        crate::util::warn(format!(
+                            "'{}' requires the mod you removed ('{removed_slug}') and will not load without it",
+                            m.name
+                        ));
+                    } else {
+                        crate::util::warn(format!(
+                            "'{}' depended on '{dep}', which was pruned as an orphan",
+                            m.name
+                        ));
+                    }
+                }
+                m.dependencies.retain(|d| !dropped.contains(d));
+            }
+        }
+        let target_lock = Lock {
+            version: lock.version,
+            minecraft: lock.minecraft.clone(),
+            mods: remaining_mods,
+        };
 
         Ok(SyncPlan {
             to_download: Vec::new(),
+            unrepairable: Vec::new(),
             to_delete,
             target_lock,
             filtered_client_mods: 0,
             pruned_orphans,
             updated_mods: 0,
             added_mods: 0,
+            declared_slug: None,
         })
+    }
+
+    /// Entries the lock owns but `mcv.toml` does not declare and no declared mod reaches:
+    /// modpack installs, local files and `--no-save` additions.
+    pub fn unmanaged_entries(inst: &Instance, lock: &Lock) -> Vec<crate::core::lock::LockedMod> {
+        let mod_deps: HashMap<String, Vec<String>> = lock
+            .mods
+            .iter()
+            .map(|m| (m.slug.clone(), m.dependencies.clone()))
+            .collect();
+        let mut reachable: HashSet<String> = HashSet::new();
+        let mut queue: Vec<String> = inst.dependencies.keys().cloned().collect();
+        while let Some(slug) = queue.pop() {
+            if reachable.insert(slug.clone())
+                && let Some(deps) = mod_deps.get(&slug)
+            {
+                queue.extend(deps.iter().cloned());
+            }
+        }
+        lock.mods
+            .iter()
+            .filter(|m| !reachable.contains(&m.slug))
+            .cloned()
+            .collect()
     }
 
     /// Plan adding a mod: resolves online dependencies via Modrinth, replaces superseded
@@ -267,29 +370,21 @@ impl ModSync {
                 continue;
             }
 
-            let ok = if dest.exists() {
-                util::sha1_file(&dest).map(|s| s == m.sha1).unwrap_or(false)
-            } else {
-                false
-            };
-
-            if !ok && !m.url.is_empty() {
-                to_download.push(Job {
-                    url: m.url.clone(),
-                    dest,
-                    sha1: Some(m.sha1.clone()),
-                });
+            if !entry_file_ok(&dest, &m) && !m.url.is_empty() {
+                to_download.push(entry_job(&m, dest));
             }
         }
 
         Ok(SyncPlan {
             to_download,
+            unrepairable: Vec::new(),
             to_delete,
             target_lock,
             filtered_client_mods,
             pruned_orphans: 0,
             updated_mods,
             added_mods,
+            declared_slug: Some(resolved.declared.slug.clone()),
         })
     }
 
@@ -368,35 +463,41 @@ impl ModSync {
                     continue;
                 }
 
-                let ok = if dest.exists() {
-                    util::sha1_file(&dest).map(|s| s == m.sha1).unwrap_or(false)
-                } else {
-                    false
-                };
-
-                if !ok && !m.url.is_empty() {
-                    to_download.push(Job {
-                        url: m.url.clone(),
-                        dest,
-                        sha1: Some(m.sha1.clone()),
-                    });
+                if !entry_file_ok(&dest, &m) && !m.url.is_empty() {
+                    to_download.push(entry_job(&m, dest));
                 }
             }
         }
 
         Ok(SyncPlan {
             to_download,
+            unrepairable: Vec::new(),
             to_delete,
             target_lock,
             filtered_client_mods,
             pruned_orphans: 0,
             updated_mods,
             added_mods: 0,
+            declared_slug: None,
         })
     }
 
-    /// Apply the synchronization plan: delete obsolete files, download missing artifacts, and save the updated lockfile.
+    /// Apply the synchronization plan: download missing artifacts, delete obsolete files, and
+    /// save the updated lockfile.
+    ///
+    /// Downloads come first on purpose: a plan that replaces a mod schedules the old jar for
+    /// deletion and the new one for download, so deleting first meant one failed transfer left
+    /// the instance with neither jar while the lock still described the old one.
     pub async fn apply(dl: &Downloader, dir: &Path, plan: &SyncPlan) -> Result<SyncReport> {
+        let mut downloaded = 0usize;
+        if !plan.to_download.is_empty() {
+            util::info(format!(
+                "downloading {} missing or updated mod files...",
+                plan.to_download.len()
+            ));
+            downloaded = dl.download_many(plan.to_download.clone()).await?;
+        }
+
         let mut deleted = 0usize;
         for path in &plan.to_delete {
             if path.exists() {
@@ -416,15 +517,6 @@ impl ModSync {
                 "filtered out {} client-only mods for dedicated server",
                 plan.filtered_client_mods
             ));
-        }
-
-        let mut downloaded = 0usize;
-        if !plan.to_download.is_empty() {
-            util::info(format!(
-                "downloading {} missing or updated mod files...",
-                plan.to_download.len()
-            ));
-            downloaded = dl.download_many(plan.to_download.clone()).await?;
         }
 
         plan.target_lock.save(dir)?;
@@ -711,6 +803,99 @@ mod tests {
             .map(|m| m.slug.clone())
             .collect();
         assert_eq!(remaining, vec!["custom-mod"]);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_plan_remove_preserves_entries_outside_the_removed_cone() {
+        // A modpack instance: nothing is declared in mcv.toml, every entry came from the pack
+        // manifest. Removing one must not touch the others.
+        let tmp = std::env::temp_dir().join(format!("mcv-test-sync-{}", util::uuid_v4()));
+        let mods_dir = tmp.join("mods");
+        std::fs::create_dir_all(&mods_dir).unwrap();
+
+        let mut lock = Lock::new("1.21.1", "dummy");
+        for (slug, file) in [("AANobbMI", "alpha.jar"), ("P7dR8mSH", "beta.jar")] {
+            let mut m = test_mod(slug, file, "sha", &[], "both");
+            m.project_id = slug.to_string();
+            lock.mods.push(m);
+        }
+        std::fs::write(mods_dir.join("alpha.jar"), b"a").unwrap();
+        std::fs::write(mods_dir.join("beta.jar"), b"b").unwrap();
+
+        let inst = test_instance(&[]);
+        let plan = ModSync::plan_remove(&tmp, &inst, &lock, "P7dR8mSH").unwrap();
+
+        assert_eq!(plan.to_delete, vec![mods_dir.join("beta.jar")]);
+        assert_eq!(plan.pruned_orphans, 0, "pack entries are not orphans");
+        let remaining: Vec<String> = plan
+            .target_lock
+            .mods
+            .iter()
+            .map(|m| m.slug.clone())
+            .collect();
+        assert_eq!(remaining, vec!["AANobbMI"]);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_plan_remove_preserves_lock_only_entries_without_edges() {
+        // Locks written before dependency edges existed: `a` is declared, `lib` is not
+        // referenced by anything. Removing `b` must not delete `lib`.
+        let tmp = std::env::temp_dir().join(format!("mcv-test-sync-{}", util::uuid_v4()));
+        let mods_dir = tmp.join("mods");
+        std::fs::create_dir_all(&mods_dir).unwrap();
+
+        let mut lock = Lock::new("1.21.1", "dummy");
+        lock.mods.push(test_mod("a", "a.jar", "sa", &[], "both"));
+        lock.mods
+            .push(test_mod("lib", "lib.jar", "sl", &[], "both"));
+        lock.mods.push(test_mod("b", "b.jar", "sb", &[], "both"));
+        for f in ["a.jar", "lib.jar", "b.jar"] {
+            std::fs::write(mods_dir.join(f), b"x").unwrap();
+        }
+
+        let inst = test_instance(&[("a", "*")]);
+        let plan = ModSync::plan_remove(&tmp, &inst, &lock, "b").unwrap();
+
+        assert_eq!(plan.to_delete, vec![mods_dir.join("b.jar")]);
+        let remaining: Vec<String> = plan
+            .target_lock
+            .mods
+            .iter()
+            .map(|m| m.slug.clone())
+            .collect();
+        assert_eq!(remaining, vec!["a", "lib"]);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_plan_remove_strips_dangling_dependency_edges() {
+        let tmp = std::env::temp_dir().join(format!("mcv-test-sync-{}", util::uuid_v4()));
+        std::fs::create_dir_all(tmp.join("mods")).unwrap();
+
+        let mut lock = Lock::new("1.21.1", "dummy");
+        lock.mods.push(test_mod("a", "a.jar", "sa", &["b"], "both"));
+        lock.mods.push(test_mod("b", "b.jar", "sb", &[], "both"));
+
+        // `b` was declared too, now removed by the user
+        let inst = test_instance(&[("a", "*")]);
+        let plan = ModSync::plan_remove(&tmp, &inst, &lock, "b").unwrap();
+
+        let a = plan
+            .target_lock
+            .mods
+            .iter()
+            .find(|m| m.slug == "a")
+            .expect("a must remain");
+        assert!(
+            a.dependencies.is_empty(),
+            "dangling edge to the removed mod must be stripped: {:?}",
+            a.dependencies
+        );
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

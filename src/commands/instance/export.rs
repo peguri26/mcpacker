@@ -32,12 +32,24 @@ struct MrpackFile {
     #[serde(rename = "fileSize")]
     file_size: u64,
     downloads: Vec<String>,
+    /// Per-file environment, part of the .mrpack format: without it a client-only mod is
+    /// indistinguishable from a shared one, and other launchers will happily install it on a
+    /// dedicated server.
+    env: MrpackEnv,
+}
+
+#[derive(Serialize)]
+struct MrpackEnv {
+    client: String,
+    server: String,
 }
 
 pub async fn run(output: Option<&str>, include_saves: bool) -> Result<()> {
     let dir = std::env::current_dir()?;
     let inst = Instance::load(&dir)?;
     let lock = Lock::load(&dir)?;
+    let cfg = crate::core::config::Config::load()?;
+    let dl = crate::net::download::Downloader::new(&cfg);
 
     let sanitized_name = inst
         .instance
@@ -52,29 +64,47 @@ pub async fn run(output: Option<&str>, include_saves: bool) -> Result<()> {
         inst.instance.name, inst.instance.minecraft, inst.instance.loader
     ));
 
-    // 1. Build dependencies map for index
+    // 1. Build dependencies map for index.
+    // The resolved id from the lock is what this instance actually runs; `mcv.toml` may hold an
+    // alias like "latest-release" that no launcher understands, and inventing a loader version
+    // when none is pinned would describe a pack nobody is running.
+    let mc_id = if lock.minecraft.id.is_empty() {
+        inst.instance.minecraft.clone()
+    } else {
+        lock.minecraft.id.clone()
+    };
     let mut dependencies = BTreeMap::new();
-    dependencies.insert("minecraft".to_string(), inst.instance.minecraft.clone());
-    match inst.instance.loader.as_str() {
-        "fabric" => {
-            let ver = inst
-                .instance
-                .loader_version
-                .as_deref()
-                .unwrap_or("0.16.9")
-                .to_string();
-            dependencies.insert("fabric-loader".to_string(), ver);
+    dependencies.insert("minecraft".to_string(), mc_id.clone());
+    if inst.instance.loader != "none" {
+        let key = match inst.instance.loader.as_str() {
+            "fabric" => "fabric-loader",
+            "neoforge" => "neoforge",
+            other => other,
+        };
+        let pinned = inst.instance.loader_version.clone();
+        let mut resolved = pinned.clone().or_else(|| {
+            crate::mc::version::installed_loader_version(&mc_id, &inst.instance.loader)
+        });
+        if resolved.is_none() {
+            // Nothing cached and nothing pinned: ask the loader's metadata service for the
+            // build this instance would run, rather than fabricating or omitting it.
+            resolved =
+                crate::mc::version::latest_loader_version(&dl, &mc_id, &inst.instance.loader).await;
         }
-        "neoforge" => {
-            let ver = inst
-                .instance
-                .loader_version
-                .as_deref()
-                .unwrap_or("21.1.1")
-                .to_string();
-            dependencies.insert("neoforge".to_string(), ver);
+        match resolved {
+            Some(ver) => {
+                if pinned.is_none() {
+                    crate::util::info(format!(
+                        "loader version is not pinned in mcv.toml; exporting {key} {ver}"
+                    ));
+                }
+                dependencies.insert(key.to_string(), ver);
+            }
+            None => crate::util::warn(format!(
+                "could not determine which {key} build this instance uses: the exported pack will\
+                 import as vanilla. Run the instance once, or pin loader_version in mcv.toml."
+            )),
         }
-        _ => {}
     }
 
     // 2. Classify mods: online mods into index, local mods into overrides/mods
@@ -103,11 +133,26 @@ pub async fn run(output: Option<&str>, include_saves: bool) -> Result<()> {
 
             let rel_path = format!("{}/{}", m.path.trim_end_matches('/'), m.filename);
 
+            let env = match m.side.as_str() {
+                "client" => MrpackEnv {
+                    client: "required".to_string(),
+                    server: "unsupported".to_string(),
+                },
+                "server" => MrpackEnv {
+                    client: "unsupported".to_string(),
+                    server: "required".to_string(),
+                },
+                _ => MrpackEnv {
+                    client: "required".to_string(),
+                    server: "required".to_string(),
+                },
+            };
             index_files.push(MrpackFile {
                 path: rel_path,
                 hashes,
                 file_size,
                 downloads: vec![m.url.clone()],
+                env,
             });
         } else {
             // Local mod without URL: pack into overrides/mods/
@@ -120,7 +165,7 @@ pub async fn run(output: Option<&str>, include_saves: bool) -> Result<()> {
         game: "minecraft".to_string(),
         version_id: format!("1.0.0-{}", chrono_compact()),
         name: inst.instance.name.clone(),
-        summary: format!("Exported by mcv for Minecraft {}", inst.instance.minecraft),
+        summary: format!("Exported by mcv for Minecraft {mc_id}"),
         files: index_files,
         dependencies,
     };
