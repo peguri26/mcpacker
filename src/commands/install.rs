@@ -26,28 +26,28 @@ pub async fn run(version: String, r#type: Option<&str>) -> Result<()> {
 
     let cfg = crate::core::config::Config::load()?;
     let dl = Downloader::new(&cfg);
-    println!("获取版本清单...");
+    crate::util::info("fetching version manifest...");
     let vj = ensure_version(&dl, &version, r#type).await?;
-    println!("完成：{} 已就绪", vj.id);
+    crate::util::info(format!("done: {} is ready", vj.id));
     Ok(())
 }
 
-/// 确保版本已安装到缓存（幂等）：manifest → 版本 JSON → client jar → libraries → 资源索引。
-/// 返回解析后的版本 JSON。
+/// Ensure version is installed into cache (idempotent): manifest -> version JSON -> client jar -> libraries -> asset index
 pub async fn ensure_version(
     dl: &Downloader,
     spec: &str,
     type_filter: Option<&str>,
 ) -> Result<VersionJson> {
     let text = dl.get_text(MANIFEST_URL).await?;
-    let manifest: VersionManifest = serde_json::from_str(&text).context("解析版本清单")?;
+    let manifest: VersionManifest =
+        serde_json::from_str(&text).context("failed to parse version manifest")?;
     let v = resolve_version(&manifest, spec, type_filter)?;
 
-    // 1. 版本 JSON（manifest 中的 sha1 校验）
+    // 1. Version JSON
     let vj_path = cache::version_json_path(&v.id);
     dl.download_to(&v.url, &vj_path, Some(&v.sha1)).await?;
     let vtext = std::fs::read_to_string(&vj_path)?;
-    let vj: VersionJson = serde_json::from_str(&vtext).context("解析版本 JSON")?;
+    let vj: VersionJson = serde_json::from_str(&vtext).context("failed to parse version JSON")?;
 
     // 2. client jar + libraries（rules 过滤）+ 资源索引
     let mut jobs = Vec::new();

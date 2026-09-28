@@ -12,8 +12,8 @@ pub async fn set(key: &str, value: &str) -> Result<()> {
     let mut cfg = Config::load()?;
     let old = cfg.set_str(key, value)?;
     match old.is_empty() {
-        true => println!("{key} = {value}"),
-        false => println!("{key} = {value}（原值: {old}）"),
+        true => crate::util::info(format!("{key} = {value}")),
+        false => crate::util::info(format!("{key} = {value} (previous: {old})")),
     }
     Ok(())
 }

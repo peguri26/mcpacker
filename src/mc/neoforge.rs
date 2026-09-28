@@ -36,28 +36,21 @@ struct Processor {
     args: Vec<String>,
 }
 
-/// 确保 NeoForge 已安装（幂等）：下载 installer → 跑 installertools 打补丁 → 生成版本 JSON。
+/// Ensure NeoForge is installed (idempotent): download installer -> run installertools -> generate version JSON
 pub async fn ensure_installed(
     dl: &Downloader,
     mc: &str,
     loader_ver: Option<&str>,
 ) -> Result<VersionJson> {
-    // 1. 确定版本
+    // 1. Determine loader version
     let ver = match loader_ver {
         Some(v) => v.to_string(),
-        None => {
-            let text = dl.get_text(META_URL).await?;
-            text.split("<latest>")
-                .nth(1)
-                .and_then(|s| s.split("</latest>").next())
-                .context("解析 NeoForge 元数据失败")?
-                .to_string()
-        }
+        None => latest_version_for_mc(dl, mc).await?,
     };
     let id = format!("neoforge-{ver}");
     let json_path = cache::version_json_path(&id);
 
-    // 幂等：已安装则补全库后返回
+    // Idempotent: return if already installed
     if json_path.exists() {
         let vj: VersionJson = serde_json::from_str(&std::fs::read_to_string(&json_path)?)?;
         ensure_libraries(dl, &vj.libraries).await?;
@@ -73,7 +66,7 @@ pub async fn ensure_installed(
     std::fs::create_dir_all(&workdir)?;
     let installer_jar = workdir.join("installer.jar");
     if !installer_jar.exists() {
-        println!("下载 NeoForge installer {ver}...");
+        crate::util::info(format!("downloading NeoForge installer {ver}..."));
         dl.download_to(&installer_url, &installer_jar, None).await?;
     }
 
@@ -89,7 +82,7 @@ pub async fn ensure_installed(
     // 4. 下载 processor 依赖（installertools fatjar 等）。
     //    universal jar（NeoForge 本体）单独下到标准 maven 路径：
     //    FML 从 -DlibraryDirectory 按坐标加载（GameLocator），不走 sha1 桶
-    println!("下载 NeoForge 工具链...");
+    crate::util::info("downloading NeoForge toolchain...");
     let mut installer_libs = profile.libraries.clone();
     if let Some(pos) = installer_libs
         .iter()
@@ -110,7 +103,7 @@ pub async fn ensure_installed(
     let vanilla_jar = cache::version_jar_path(mc);
     if !vanilla_jar.exists() {
         bail!(
-            "vanilla 客户端缺失: {}（先 mcv install {mc}）",
+            "vanilla client jar missing: {} (run 'mcv install {mc}' first)",
             vanilla_jar.display()
         );
     }
@@ -122,7 +115,7 @@ pub async fn ensure_installed(
         .processors
         .iter()
         .find(|p| p.args.iter().any(|a| a.contains("PROCESS_MINECRAFT_JAR")))
-        .context("install_profile 缺少 PROCESS_MINECRAFT_JAR processor")?;
+        .context("install_profile missing PROCESS_MINECRAFT_JAR processor")?;
 
     let mut vars = BTreeMap::new();
     vars.insert("INSTALLER", installer_jar.display().to_string());
@@ -135,32 +128,31 @@ pub async fn ensure_installed(
     vars.insert("BINPATCH", binpatch.display().to_string());
 
     let tool_jar = find_processor_jar(dl, &profile.libraries, &processor.jar)?;
-    println!("对 vanilla jar 打 NeoForge 补丁...");
+    crate::util::info("applying NeoForge binary patches to vanilla jar...");
     let mut cmd = std::process::Command::new(&java);
     cmd.arg("-jar").arg(&tool_jar);
     for a in &processor.args {
         cmd.arg(expand_braces(a, &vars));
     }
-    let status = cmd.status().context("运行 installertools 失败")?;
+    let status = cmd.status().context("failed to execute installertools")?;
     if !status.success() {
         bail!(
-            "NeoForge 补丁失败（installertools 退出码 {:?}）",
+            "NeoForge patching failed (installertools exit code {:?})",
             status.code()
         );
     }
     if !patched_jar.exists() {
-        bail!("补丁未生成: {}", patched_jar.display());
+        bail!("patched jar was not produced: {}", patched_jar.display());
     }
 
-    // 6. 生成版本 JSON：模板原样（patched/universal 不进 libraries，
-    //    由 FML 从 -DlibraryDirectory 按坐标加载，见 GameLocator.locateProductionMinecraft）
+    // 6. Generate version JSON
     let vj = json_template;
     if let Some(parent) = json_path.parent() {
         std::fs::create_dir_all(parent)?;
     }
     std::fs::write(&json_path, serde_json::to_string_pretty(&vj)?)?;
     ensure_libraries(dl, &vj.libraries).await?;
-    println!("已安装 NeoForge {ver}");
+    crate::util::info(format!("installed NeoForge {ver}"));
     Ok(vj)
 }
 
@@ -176,18 +168,24 @@ fn find_processor_jar(dl: &Downloader, libs: &[Library], coord: &str) -> Result<
     let lib = libs
         .iter()
         .find(|l| l.name == coord)
-        .with_context(|| format!("install_profile 缺少工具库 {coord}"))?;
-    let d = lib.downloads.as_ref().context("工具库缺少 downloads")?;
-    let a = d.artifact.as_ref().context("工具库缺少 artifact")?;
+        .with_context(|| format!("install_profile missing tool library {coord}"))?;
+    let d = lib
+        .downloads
+        .as_ref()
+        .context("tool library missing downloads")?;
+    let a = d
+        .artifact
+        .as_ref()
+        .context("tool library missing artifact")?;
     let rel = a.path.clone().unwrap_or_else(|| maven_path(&lib.name));
     let p = cache::library_path(&rel, &a.sha1);
     if !p.exists() {
-        bail!("工具库未下载: {}", p.display());
+        bail!("tool library not downloaded: {}", p.display());
     }
     Ok(p)
 }
 
-/// 安装器工具链 Java：优先系统 Java，其次已装运行时
+/// Java runtime for installer tools
 fn find_installer_java() -> Result<PathBuf> {
     if let Some((path, _)) = crate::java::detect_system_java() {
         return Ok(path);
@@ -198,7 +196,7 @@ fn find_installer_java() -> Result<PathBuf> {
             return Ok(p);
         }
     }
-    bail!("需要 Java 运行 NeoForge 安装器（mcv java install <主版本>）")
+    bail!("Java runtime is required to run NeoForge installer (mcv java install <major>)")
 }
 
 /// 展开 {VAR} 模板
@@ -248,8 +246,61 @@ fn extract_zip_file(zip_path: &std::path::Path, name: &str, dest: &std::path::Pa
     let mut zip = zip::ZipArchive::new(file)?;
     let mut entry = zip
         .by_name(name)
-        .with_context(|| format!("zip 内缺少 {name}"))?;
+        .with_context(|| format!("zip archive missing {name}"))?;
     let mut out = std::fs::File::create(dest)?;
     std::io::copy(&mut entry, &mut out)?;
     Ok(())
+}
+
+/// Query latest compatible NeoForge version for a specific Minecraft release
+pub async fn latest_version_for_mc(dl: &Downloader, mc: &str) -> Result<String> {
+    // 1. Try BMCLAPI list endpoint first
+    let bmcl_url = format!("https://bmclapi2.bangbang93.com/neoforge/list/{mc}");
+    if let Ok(text) = dl.get_text(&bmcl_url).await
+        && let Ok(list) = serde_json::from_str::<Vec<serde_json::Value>>(&text)
+        && let Some(first) = list.first()
+        && let Some(v) = first["version"].as_str()
+    {
+        return Ok(v.to_string());
+    }
+
+    // 2. Fallback to maven metadata xml
+    let prefix = mc_to_neoforge_prefix(mc);
+    if let Ok(text) = dl.get_text(META_URL).await {
+        let mut matched_versions = Vec::new();
+        for line in text.lines() {
+            if let Some(v) = line
+                .trim()
+                .strip_prefix("<version>")
+                .and_then(|s| s.strip_suffix("</version>"))
+                && v.starts_with(&prefix)
+            {
+                matched_versions.push(v.to_string());
+            }
+        }
+        if let Some(latest) = matched_versions.last() {
+            return Ok(latest.clone());
+        }
+        if let Some(latest_global) = text
+            .split("<latest>")
+            .nth(1)
+            .and_then(|s| s.split("</latest>").next())
+        {
+            return Ok(latest_global.to_string());
+        }
+    }
+
+    bail!("failed to resolve NeoForge version for Minecraft {mc}")
+}
+
+fn mc_to_neoforge_prefix(mc: &str) -> String {
+    if let Some(rest) = mc.strip_prefix("1.") {
+        let parts: Vec<&str> = rest.split('.').collect();
+        match parts.len() {
+            1 => format!("{}.0.", parts[0]),
+            _ => format!("{}.{}.", parts[0], parts[1]),
+        }
+    } else {
+        format!("{mc}.")
+    }
 }

@@ -72,9 +72,9 @@ pub fn java_version_from_release(root: &Path) -> Option<String> {
     None
 }
 
-/// 下载并安装 Adoptium JDK 到 ~/.mcv/java/<major>/jdk
+/// Download and install Adoptium JDK into ~/.mcv/java/<major>/jdk
 pub async fn install(major: &str) -> Result<()> {
-    let major_num: i32 = major.parse().context("主版本号必须是数字")?;
+    let major_num: i32 = major.parse().context("major version must be an integer")?;
     let cfg = Config::load()?;
     let dl = Downloader::new(&cfg);
 
@@ -83,26 +83,29 @@ pub async fn install(major: &str) -> Result<()> {
         adoptium_os(),
         adoptium_arch()
     );
-    println!("查询 Adoptium（Java {major_num}）...");
+    util::info(format!("querying Adoptium (Java {major_num})..."));
     let text = dl.get_text(&url).await?;
-    let assets: Vec<AdoptiumAsset> = serde_json::from_str(&text).context("解析 Adoptium 响应")?;
+    let assets: Vec<AdoptiumAsset> =
+        serde_json::from_str(&text).context("failed to parse Adoptium response")?;
     let asset = assets
         .first()
-        .with_context(|| format!("Adoptium 没有 Java {major_num} 的构建"))?;
+        .with_context(|| format!("Adoptium has no builds for Java {major_num}"))?;
     let pkg = &asset.binary.package;
-    println!("下载 {}（{}）...", asset.release_name, pkg.name);
+    util::info(format!(
+        "downloading {} ({})...",
+        asset.release_name, pkg.name
+    ));
 
     let java_dir = paths::java_dir().join(major_num.to_string());
     std::fs::create_dir_all(&java_dir)?;
     let archive = java_dir.join("download.tmp");
-    // 清理可能的上次中断残留（sha1=None 时 download_to 不会覆盖已存在文件）
     let _ = std::fs::remove_file(&archive);
     dl.download_to(&pkg.link, &archive, None).await?;
 
-    // sha256 校验
+    // Verify sha256
     let got = util::sha256_file(&archive)?;
     if got != pkg.checksum {
-        bail!("sha256 校验失败: {got} != {}", pkg.checksum);
+        bail!("sha256 checksum mismatch: {got} != {}", pkg.checksum);
     }
 
     let root = installed_root(major_num);
@@ -120,45 +123,66 @@ pub async fn install(major: &str) -> Result<()> {
         extract_targz(&archive, &extract)?;
     }
 
-    // 顶层目录 → jdk
     let top = std::fs::read_dir(&extract)?
         .flatten()
         .map(|e| e.path())
         .find(|p| p.is_dir())
-        .with_context(|| format!("解压产物异常: {}", extract.display()))?;
+        .with_context(|| format!("unexpected extraction layout: {}", extract.display()))?;
     std::fs::rename(&top, &root)?;
     let _ = std::fs::remove_file(&archive);
     let _ = std::fs::remove_dir_all(&extract);
 
     let java = java_bin(&root);
     if !java.exists() {
-        bail!("安装完成但找不到 {}，请手动检查", java.display());
+        bail!("installation finished but '{}' not found", java.display());
     }
-    println!(
-        "已安装 Java {}: {}（{}）",
+
+    // Smoke-test the runtime: Adoptium builds are glibc-linked, so on musl distros
+    // (Alpine) the binary exists but cannot execute. Without this check the failure
+    // only surfaces later as a bare "No such file or directory (os error 2)".
+    if !jvm_runs(&java) {
+        util::warn(format!(
+            "the installed runtime at {} cannot execute on this system",
+            java.display()
+        ));
+        util::warn(
+            "Adoptium builds link against glibc; on musl-based distros (e.g. Alpine) install a musl JDK instead (apk add openjdk21) or use a glibc-based distribution",
+        );
+    }
+
+    util::info(format!(
+        "installed Java {}: {} ({})",
         major_num,
         java.display(),
         java_version_from_release(&root).unwrap_or_default()
-    );
+    ));
     Ok(())
+}
+
+/// Probe whether a JVM binary can actually execute here
+fn jvm_runs(java: &Path) -> bool {
+    std::process::Command::new(java)
+        .arg("-version")
+        .output()
+        .is_ok_and(|out| out.status.success())
 }
 
 fn extract_targz(archive: &Path, dest: &Path) -> Result<()> {
     let file = std::fs::File::open(archive)?;
     let tar = flate2::read::GzDecoder::new(file);
     let mut ar = tar::Archive::new(tar);
-    ar.unpack(dest).context("解压失败")?;
+    ar.unpack(dest).context("failed to extract tar.gz")?;
     Ok(())
 }
 
 fn extract_zip(archive: &Path, dest: &Path) -> Result<()> {
     let file = std::fs::File::open(archive)?;
-    let mut zip = zip::ZipArchive::new(file).context("打开 zip")?;
-    zip.extract(dest).context("解压失败")?;
+    let mut zip = zip::ZipArchive::new(file).context("failed to open zip")?;
+    zip.extract(dest).context("failed to extract zip")?;
     Ok(())
 }
 
-/// 查找给定 major 的 Java：mcv 管理 → JAVA_HOME → PATH
+/// Resolve Java executable for major version: managed -> JAVA_HOME -> PATH
 pub fn resolve_java(major: i32) -> Result<PathBuf> {
     let managed = installed_root(major);
     let managed_bin = java_bin(&managed);
@@ -168,7 +192,9 @@ pub fn resolve_java(major: i32) -> Result<PathBuf> {
     if let Some((path, _v)) = detect_system_java() {
         return Ok(path);
     }
-    bail!("需要 Java {major}（版本 JSON 要求），未找到。运行 mcv java install {major} 安装");
+    bail!(
+        "Java {major} required by version manifest, but not found. Run 'mcv java install {major}' to install."
+    );
 }
 
 /// 检测系统 Java：JAVA_HOME 优先，其次 PATH 上的 java。返回 (路径, 主版本号)

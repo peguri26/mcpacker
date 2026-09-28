@@ -45,7 +45,7 @@ pub fn load_chain(root_id: &str) -> Result<Vec<VersionJson>> {
     for _ in 0..16 {
         let path = cache::version_json_path(&id);
         let text = std::fs::read_to_string(&path)
-            .with_context(|| format!("版本 {} 未安装（运行 mcv install {}）", id, id))?;
+            .with_context(|| format!("version '{id}' is not installed (run 'mcv install {id}')"))?;
         let vj: VersionJson = serde_json::from_str(&text)?;
         let next = vj.inherits_from.clone();
         chain.push(vj);
@@ -162,14 +162,17 @@ fn natives_classifier_key(
 fn ensure_natives(merged: &Merged) -> Result<PathBuf> {
     let dir = paths::natives_dir().join(&merged.version_id);
     for (lib, classifier) in &merged.native_jars {
-        let d = lib.downloads.as_ref().context("natives 库缺少 downloads")?;
+        let d = lib
+            .downloads
+            .as_ref()
+            .context("natives library missing downloads")?;
         let (rel, sha1, exclude) = match classifier {
             Some(key) => {
                 let cs = d
                     .classifiers
                     .as_ref()
-                    .context("natives 库缺少 classifiers")?;
-                let a = cs.get(key).context("classifier 不存在")?;
+                    .context("natives library missing classifiers")?;
+                let a = cs.get(key).context("classifier not found")?;
                 (
                     a.path
                         .clone()
@@ -179,7 +182,10 @@ fn ensure_natives(merged: &Merged) -> Result<PathBuf> {
                 )
             }
             None => {
-                let a = d.artifact.as_ref().context("natives 库缺少 artifact")?;
+                let a = d
+                    .artifact
+                    .as_ref()
+                    .context("natives library missing artifact")?;
                 (
                     a.path.clone().unwrap_or_else(|| artifact_path(lib)),
                     a.sha1.clone(),
@@ -190,7 +196,7 @@ fn ensure_natives(merged: &Merged) -> Result<PathBuf> {
         let jar = cache::library_path(&rel, &sha1);
         if !jar.exists() {
             bail!(
-                "natives 文件缺失: {}（运行 mcv install 修复）",
+                "natives file missing: {} (run 'mcv install' to fix)",
                 jar.display()
             );
         }
@@ -236,7 +242,10 @@ fn classpath(merged: &Merged) -> Result<String> {
             let rel = a.path.clone().unwrap_or_else(|| artifact_path(lib));
             let p = cache::library_path(&rel, &a.sha1);
             if !p.exists() {
-                bail!("库文件缺失: {}（运行 mcv install 修复）", p.display());
+                bail!(
+                    "library file missing: {} (run 'mcv install' to fix)",
+                    p.display()
+                );
             }
             entries.push(p);
         }
@@ -244,7 +253,7 @@ fn classpath(merged: &Merged) -> Result<String> {
     let client = cache::version_jar_path(&merged.client_jar_id);
     if !client.exists() {
         bail!(
-            "客户端 jar 缺失: {}（运行 mcv install 修复）",
+            "client jar missing: {} (run 'mcv install' to fix)",
             client.display()
         );
     }
@@ -299,7 +308,7 @@ pub async fn launch(
     let asset_index = merged
         .asset_index
         .clone()
-        .context("版本链缺少 assetIndex")?;
+        .context("version chain missing assetIndex")?;
 
     // logging 文件（版本 JSON 声明，缺失则下载；失败不阻断启动）
     let mut vars = BTreeMap::new();
@@ -310,7 +319,9 @@ pub async fn launch(
                 .download_to(&log.file.url, &log_path, Some(&log.file.sha1))
                 .await
         {
-            eprintln!("警告: log4j 配置下载失败，跳过: {e:#}");
+            crate::util::warn(format!(
+                "failed to download log4j configuration, skipping: {e:#}"
+            ));
         }
         if log_path.exists() {
             vars.insert("path", log_path.display().to_string());
@@ -341,7 +352,7 @@ pub async fn launch(
     let main_class = merged
         .main_class
         .as_ref()
-        .context("版本 JSON 缺少 mainClass")?;
+        .context("version manifest missing mainClass")?;
 
     let mut cmd = std::process::Command::new(&java);
     cmd.current_dir(dir);
@@ -396,12 +407,12 @@ pub async fn launch(
         cmd.arg(a);
     }
 
-    println!(
-        "启动 {}（Java {}: {}）",
+    crate::util::info(format!(
+        "launching {} (Java {}: {})",
         merged.version_id,
         java_major,
         java.display()
-    );
-    let status = cmd.status().context("启动 Minecraft 失败")?;
+    ));
+    let status = cmd.status().context("failed to launch Minecraft process")?;
     Ok(status.code().unwrap_or(1))
 }

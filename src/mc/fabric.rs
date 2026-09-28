@@ -10,64 +10,29 @@ use crate::net::download::Downloader;
 #[derive(Deserialize)]
 struct FabricEntry {
     loader: FabricLoader,
-    #[allow(dead_code)]
-    intermediary: FabricIntermediary,
-    #[serde(rename = "launcherMeta")]
-    launcher_meta: LauncherMeta,
 }
 
 #[derive(Deserialize)]
 struct FabricLoader {
     version: String,
-    maven: String,
 }
 
 #[derive(Deserialize)]
-struct FabricIntermediary {
-    #[allow(dead_code)]
-    maven: String,
-    #[allow(dead_code)]
-    version: String,
-}
-
-#[derive(Deserialize)]
-struct LauncherMeta {
+struct FabricProfileJson {
+    #[serde(default)]
+    #[serde(rename = "inheritsFrom")]
+    inherits_from: Option<String>,
+    #[serde(default)]
     #[serde(rename = "mainClass")]
-    main_class: MainClass,
-    libraries: LauncherLibraries,
-}
-
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum MainClass {
-    Pair {
-        client: String,
-        #[allow(dead_code)]
-        server: String,
-    },
-    Single(String),
-}
-
-impl MainClass {
-    fn client(&self) -> &str {
-        match self {
-            MainClass::Pair { client, .. } => client,
-            MainClass::Single(s) => s,
-        }
-    }
-}
-
-#[derive(Deserialize)]
-struct LauncherLibraries {
+    main_class: Option<String>,
     #[serde(default)]
-    #[allow(dead_code)]
-    client: Vec<FabricLib>,
+    arguments: Arguments,
     #[serde(default)]
-    common: Vec<FabricLib>,
+    libraries: Vec<FabricProfileLib>,
 }
 
 #[derive(Deserialize)]
-struct FabricLib {
+struct FabricProfileLib {
     name: String,
     #[serde(default)]
     url: String,
@@ -77,25 +42,27 @@ struct FabricLib {
     size: i64,
 }
 
-/// 确保 Fabric loader 已安装（幂等），返回补丁版本 JSON。
-/// 安装 = 拼补丁 JSON（inheritsFrom 主版本）+ 下载 loader 与库，纯 HTTP。
+/// Ensure Fabric loader is installed (idempotent), returning patch VersionJson
 pub async fn ensure_installed(
     dl: &Downloader,
     mc: &str,
     loader_ver: Option<&str>,
 ) -> Result<VersionJson> {
-    let url = format!("https://meta.fabricmc.net/v2/versions/loader/{mc}");
-    let text = dl.get_text(&url).await?;
-    let entries: Vec<FabricEntry> = serde_json::from_str(&text).context("解析 Fabric meta")?;
-    let entry = match loader_ver {
-        Some(v) => entries
-            .iter()
-            .find(|e| e.loader.version == v)
-            .with_context(|| format!("Fabric loader {v} 不支持 Minecraft {mc}"))?,
-        None => entries.first().context("Fabric 无可用 loader 版本")?,
+    let loader_version = match loader_ver {
+        Some(v) => v.to_string(),
+        None => {
+            let url = format!("https://meta.fabricmc.net/v2/versions/loader/{mc}");
+            let text = dl.get_text(&url).await?;
+            let entries: Vec<FabricEntry> =
+                serde_json::from_str(&text).context("failed to parse Fabric metadata")?;
+            let entry = entries
+                .first()
+                .context("no available Fabric loader version for this Minecraft version")?;
+            entry.loader.version.clone()
+        }
     };
 
-    let id = format!("{mc}-fabric-loader-{}", entry.loader.version);
+    let id = format!("{mc}-fabric-loader-{loader_version}");
     let json_path = cache::version_json_path(&id);
 
     if json_path.exists() {
@@ -105,33 +72,26 @@ pub async fn ensure_installed(
         return Ok(vj);
     }
 
-    // 生成补丁 JSON：fabric-loader 本体（meta 的 libraries 不含它）+ common 库
-    let loader_rel = maven_path(&entry.loader.maven);
-    let mut libraries = vec![Library {
-        name: entry.loader.maven.clone(),
-        url: None,
-        downloads: Some(LibraryDownloads {
-            artifact: Some(Artifact {
-                url: format!("https://maven.fabricmc.net/{loader_rel}"),
-                sha1: String::new(),
-                size: 0,
-                path: Some(loader_rel),
-            }),
-            classifiers: None,
-        }),
-        rules: None,
-        extract: None,
-        natives: None,
-    }];
-    for l in &entry.launcher_meta.libraries.common {
-        libraries.push(fabric_lib_to_library(l));
-    }
+    // Fetch official complete profile json from Fabric meta
+    let profile_url =
+        format!("https://meta.fabricmc.net/v2/versions/loader/{mc}/{loader_version}/profile/json");
+    let profile_text = dl.get_text(&profile_url).await?;
+    let profile: FabricProfileJson =
+        serde_json::from_str(&profile_text).context("failed to parse Fabric profile json")?;
+
+    let libraries: Vec<Library> = profile
+        .libraries
+        .iter()
+        .map(fabric_profile_lib_to_library)
+        .collect();
 
     let vj = VersionJson {
         id: id.clone(),
-        inherits_from: Some(mc.to_string()),
-        main_class: Some(entry.launcher_meta.main_class.client().to_string()),
-        arguments: Arguments::default(),
+        inherits_from: profile.inherits_from.or_else(|| Some(mc.to_string())),
+        main_class: profile
+            .main_class
+            .or_else(|| Some("net.fabricmc.loader.impl.launch.knot.KnotClient".to_string())),
+        arguments: profile.arguments,
         asset_index: None,
         assets: None,
         java_version: None,
@@ -147,19 +107,24 @@ pub async fn ensure_installed(
     }
     std::fs::write(&json_path, serde_json::to_string_pretty(&vj)?)?;
     ensure_libraries(dl, &vj.libraries).await?;
-    println!("已安装 Fabric loader {}", entry.loader.version);
+    crate::util::info(format!("installed Fabric loader {loader_version}"));
     Ok(vj)
 }
 
-/// meta 的库（url 前缀 + sha1）转标准 Library 格式
-fn fabric_lib_to_library(l: &FabricLib) -> Library {
+fn fabric_profile_lib_to_library(l: &FabricProfileLib) -> Library {
     let rel = maven_path(&l.name);
+    let base_url = if l.url.is_empty() {
+        "https://maven.fabricmc.net/"
+    } else {
+        &l.url
+    };
+    let clean_base = base_url.trim_end_matches('/');
     Library {
         name: l.name.clone(),
         url: None,
         downloads: Some(LibraryDownloads {
             artifact: Some(Artifact {
-                url: format!("{}{}", l.url, rel),
+                url: format!("{clean_base}/{rel}"),
                 sha1: l.sha1.clone(),
                 size: l.size,
                 path: Some(rel),

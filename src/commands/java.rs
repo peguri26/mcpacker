@@ -20,16 +20,16 @@ pub async fn list(json: bool) -> Result<()> {
         return Ok(());
     }
     if installed.is_empty() {
-        println!("mcv 管理的 Java：无（运行 mcv java install <主版本>）");
+        crate::util::info("managed Java: none (run 'mcv java install <major>')");
     } else {
-        println!("mcv 管理的 Java：");
+        crate::util::info("managed Java:");
         for (major, ver) in &installed {
-            println!("  {major}（{ver}）");
+            println!("  {major} ({ver})");
         }
     }
     match system {
-        Some((path, ver)) => println!("系统 Java：{}（{ver}）", path.display()),
-        None => println!("系统 Java：未检测到"),
+        Some((path, ver)) => crate::util::info(format!("system Java: {} ({ver})", path.display())),
+        None => crate::util::info("system Java: not detected"),
     }
     Ok(())
 }

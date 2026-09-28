@@ -1,11 +1,11 @@
 use anyhow::Result;
 
-/// 存档备份：saves/ 打包为 zip
+/// Backup world saves to zip archive
 pub async fn run(output: Option<&str>) -> Result<()> {
     let dir = std::env::current_dir()?;
     let saves = dir.join("saves");
     if !saves.is_dir() {
-        anyhow::bail!("实例没有 saves/ 目录");
+        anyhow::bail!("instance does not contain a 'saves/' directory");
     }
     let name = dir
         .file_name()
@@ -26,7 +26,7 @@ pub async fn run(output: Option<&str>) -> Result<()> {
     zip_saves(&saves, &mut zip)?;
     zip.finish()?;
 
-    println!("已备份: {}", dest.display());
+    crate::util::info(format!("backup created: {}", dest.display()));
     Ok(())
 }
 

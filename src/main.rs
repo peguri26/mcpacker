@@ -17,8 +17,7 @@ async fn main() {
     match commands::run(cli).await {
         Ok(()) => {}
         Err(e) => {
-            // 脚本友好：失败退出码非 0
-            eprintln!("错误: {:#}", e);
+            util::error(format!("{:#}", e));
             std::process::exit(1);
         }
     }

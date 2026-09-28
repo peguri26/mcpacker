@@ -249,7 +249,7 @@ pub fn resolve_version<'a>(
         }
         _ => find(arg),
     };
-    v.ok_or_else(|| anyhow::anyhow!("找不到版本: {arg}"))
+    v.ok_or_else(|| anyhow::anyhow!("version not found: {arg}"))
 }
 
 /// classifier 的相对路径（g/a/v/a-v-<classifier>.jar）

@@ -3,6 +3,7 @@ mod backup;
 mod cache;
 mod config;
 mod doctor;
+mod export;
 mod init;
 mod install;
 mod java;
@@ -11,13 +12,18 @@ mod lock;
 mod login;
 mod remove;
 mod run;
+mod search;
+mod server;
 mod sync;
+mod tree;
 mod update;
 mod verify;
 
 use anyhow::Result;
 
-use crate::cli::{CacheCommand, Cli, Command, ConfigCommand, JavaCommand, ListCommand};
+use crate::cli::{
+    CacheCommand, Cli, Command, ConfigCommand, JavaCommand, ListCommand, ServerCommand,
+};
 
 pub async fn run(cli: Cli) -> Result<()> {
     match cli.command {
@@ -42,7 +48,7 @@ pub async fn run(cli: Cli) -> Result<()> {
         },
         Command::Cache { command } => match command {
             CacheCommand::Dir => cache::dir().await,
-            CacheCommand::Prune => cache::prune().await,
+            CacheCommand::Prune { dry_run } => cache::prune(dry_run).await,
         },
         Command::Config { command } => match command {
             ConfigCommand::Get { key } => config::get(&key).await,
@@ -55,12 +61,53 @@ pub async fn run(cli: Cli) -> Result<()> {
             no_deps,
             no_save,
         } => add::run(target, r#type.as_deref(), no_deps, no_save).await,
+        Command::Search {
+            query,
+            limit,
+            loader,
+            mc,
+            plain,
+        } => search::run(query, limit, loader, mc, plain, cli.json).await,
         Command::Remove { target } => remove::run(&target).await,
         Command::Lock { update } => lock::run(update.as_deref()).await,
         Command::Sync => sync::run().await,
+        Command::Tree {
+            invert,
+            depth,
+            no_dedupe,
+        } => tree::run(invert, depth, no_dedupe, cli.json).await,
         Command::Update { check, target, all } => update::run(check, target.as_deref(), all).await,
         Command::Verify { fix } => verify::run(fix).await,
         Command::Doctor => doctor::run(cli.json).await,
         Command::Backup { output } => backup::run(output.as_deref()).await,
+        Command::Export {
+            output,
+            include_saves,
+        } => export::run(output.as_deref(), include_saves).await,
+        Command::Server { command } => match command {
+            ServerCommand::Init {
+                mc,
+                loader,
+                agree_eula,
+                port,
+            } => server::init(mc, loader, agree_eula, port).await,
+            ServerCommand::Run {
+                memory,
+                nogui,
+                jvm_args,
+            } => server::run_server(memory, nogui, jvm_args).await,
+            ServerCommand::Deploy {
+                target,
+                remote_dir,
+                port,
+                identity,
+                run,
+                memory,
+            } => server::deploy(target, remote_dir, port, identity, run, memory).await,
+            ServerCommand::Export { output } => {
+                let _ = server::export_bundle(output.as_deref()).await?;
+                Ok(())
+            }
+        },
     }
 }

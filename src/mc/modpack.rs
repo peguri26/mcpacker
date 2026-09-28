@@ -9,8 +9,103 @@ use crate::core::config::Config;
 use crate::core::instance::{Instance, ModpackSection};
 use crate::net::download::{Downloader, Job};
 
-/// 内置 CurseForge API 代理（PCL2/HMCL 同款，config.proxy 可覆盖）
+/// Built-in CurseForge API proxy (same as PCL2/HMCL, overridable via config.proxy)
 const CURSEFORGE_PROXY: &str = "https://mod.mcimirror.top/curseforge";
+const MODRINTH_API: &str = "https://api.modrinth.com/v2";
+
+/// Extract `(project_id, version_id)` from a Modrinth CDN download URL
+fn parse_modrinth_url(url: &str) -> (String, String) {
+    let Some(rest) = url.split("/data/").nth(1) else {
+        return (String::new(), String::new());
+    };
+    let mut parts = rest.split('/');
+    let project_id = parts.next().unwrap_or_default().to_string();
+    let version_id = parts
+        .nth(1)
+        .unwrap_or_default()
+        .split('%')
+        .next()
+        .unwrap_or_default()
+        .to_string();
+    (project_id, version_id)
+}
+
+/// Side implied purely by the pack author's declared environment
+fn pack_env_side(env: Option<&MrpackEnv>) -> String {
+    match env {
+        Some(e) => match (e.client.as_deref(), e.server.as_deref()) {
+            (Some("unsupported"), _) => "server".to_string(),
+            (_, Some("unsupported")) => "client".to_string(),
+            _ => "both".to_string(),
+        },
+        None => "both".to_string(),
+    }
+}
+
+/// Query Modrinth for authoritative project environment metadata in bulk.
+/// Returns project_id -> "both" | "client" | "server".
+///
+/// Pack metadata alone is unreliable: Fabulously Optimized labels every file
+/// `server: required`, yet 36 of its 51 mods are declared server-unsupported by
+/// Modrinth itself. Trusting the pack would ship Sodium/Iris to a dedicated server.
+async fn resolve_mrpack_sides(
+    dl: &Downloader,
+    files: &[MrpackFile],
+) -> std::collections::HashMap<String, String> {
+    let mut out = std::collections::HashMap::new();
+    let mut ids: Vec<String> = files
+        .iter()
+        .filter_map(|f| {
+            let (pid, _) = parse_modrinth_url(f.downloads.first()?);
+            if pid.is_empty() { None } else { Some(pid) }
+        })
+        .collect();
+    ids.sort();
+    ids.dedup();
+
+    for chunk in ids.chunks(50) {
+        let list = serde_json::to_string(chunk).unwrap_or_else(|_| "[]".to_string());
+        let url = format!("{MODRINTH_API}/projects?ids={}", urlencoding::encode(&list));
+        let Ok(text) = dl.get_text(&url).await else {
+            continue;
+        };
+        let Ok(projects) = serde_json::from_str::<Vec<serde_json::Value>>(&text) else {
+            continue;
+        };
+        for p in projects {
+            let (Some(id), Some(slug)) = (p["id"].as_str(), p["slug"].as_str()) else {
+                continue;
+            };
+            let client = p["client_side"].as_str().unwrap_or("");
+            let server = p["server_side"].as_str().unwrap_or("");
+            let side = match (client, server) {
+                (_, "unsupported") => "client",
+                ("unsupported", _) => "server",
+                _ => "both",
+            };
+            out.insert(id.to_string(), side.to_string());
+            out.insert(slug.to_string(), side.to_string());
+        }
+    }
+
+    out
+}
+
+/// Minimal percent-encoding for query values
+mod urlencoding {
+    pub fn encode(s: &str) -> String {
+        let mut out = String::with_capacity(s.len() * 3);
+        for b in s.bytes() {
+            match b {
+                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                    out.push(b as char)
+                }
+                _ => out.push_str(&format!("%{b:02X}")),
+            }
+        }
+        out
+    }
+}
 
 #[derive(Deserialize)]
 struct MrpackIndex {
@@ -27,6 +122,17 @@ struct MrpackFile {
     hashes: BTreeMap<String, String>,
     #[serde(default)]
     downloads: Vec<String>,
+    /// Environment declared by the pack author: { client: required|optional|unsupported, server: ... }
+    #[serde(default)]
+    env: Option<MrpackEnv>,
+}
+
+#[derive(Deserialize)]
+struct MrpackEnv {
+    #[serde(default)]
+    client: Option<String>,
+    #[serde(default)]
+    server: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -57,16 +163,16 @@ struct CurseFile {
     file_id: i64,
 }
 
-/// 安装整合包到当前目录（zip 已下载到本地）
+/// Install modpack to current directory
 pub async fn install_zip(dl: &Downloader, dir: &Path, zip_path: &Path) -> Result<()> {
     if Instance::load(dir).is_ok() {
-        bail!("当前目录已是 mcv 实例，请换空目录安装整合包");
+        bail!("current directory is already an mcv instance, please choose an empty directory");
     }
     let kind = detect_kind(zip_path)?;
     match kind {
         "modrinth" => install_mrpack(dl, dir, zip_path).await,
         "curseforge" => install_curseforge(dl, dir, zip_path).await,
-        other => bail!("未知整合包格式: {other}"),
+        other => bail!("unsupported modpack format: {other}"),
     }
 }
 
@@ -78,7 +184,7 @@ fn detect_kind(zip_path: &Path) -> Result<&'static str> {
     } else if zip.by_name("manifest.json").is_ok() {
         Ok("curseforge")
     } else {
-        bail!("zip 内既没有 modrinth.index.json 也没有 manifest.json")
+        bail!("zip archive contains neither modrinth.index.json nor manifest.json")
     }
 }
 
@@ -88,9 +194,10 @@ async fn install_mrpack(dl: &Downloader, dir: &Path, zip_path: &Path) -> Result<
     let mut idx_text = String::new();
     zip.by_name("modrinth.index.json")?
         .read_to_string(&mut idx_text)?;
-    let idx: MrpackIndex = serde_json::from_str(&idx_text).context("解析 modrinth.index.json")?;
+    let idx: MrpackIndex =
+        serde_json::from_str(&idx_text).context("failed to parse modrinth.index.json")?;
 
-    println!("整合包: {} {}", idx.name, idx.version_id);
+    crate::util::info(format!("modpack: {} {}", idx.name, idx.version_id));
     let loader = match idx.dependencies.keys().find(|k| *k != "minecraft") {
         Some(k) => k.clone(),
         None => "none".to_string(),
@@ -98,27 +205,27 @@ async fn install_mrpack(dl: &Downloader, dir: &Path, zip_path: &Path) -> Result<
     let minecraft = idx
         .dependencies
         .get("minecraft")
-        .context("index 缺少 minecraft 依赖")?
+        .context("index missing minecraft dependency")?
         .clone();
     let loader_clean = match loader.as_str() {
         "fabric-loader" => "fabric",
         "neoforge" => "neoforge",
-        "forge" => bail!("暂不支持 Forge 整合包（M2 只做 Fabric/NeoForge）"),
-        "quilt-loader" => bail!("暂不支持 Quilt 整合包"),
+        "forge" => bail!("Forge modpacks are not yet supported (Fabric/NeoForge only)"),
+        "quilt-loader" => bail!("Quilt modpacks are not supported"),
         "none" => "none",
-        other => bail!("未知加载器: {other}"),
+        other => bail!("unknown loader: {other}"),
     };
 
-    // 建实例
     let inst = Instance::new(
         idx.name.clone(),
         minecraft.clone(),
         loader_clean.to_string(),
     );
     inst.save(dir)?;
-    println!("已建实例（mc={minecraft}，loader={loader_clean}）");
+    crate::util::info(format!(
+        "created instance (mc={minecraft}, loader={loader_clean})"
+    ));
 
-    // 下载文件（sha1 校验，按 path 落位）
     let mut jobs = Vec::new();
     let mut count = 0usize;
     for f in &idx.files {
@@ -126,18 +233,67 @@ async fn install_mrpack(dl: &Downloader, dir: &Path, zip_path: &Path) -> Result<
         if let Some(parent) = dest.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let url = f.downloads.first().context("文件没有下载地址")?.clone();
+        let url = f
+            .downloads
+            .first()
+            .context("file has no download URL")?
+            .clone();
         let sha1 = f.hashes.get("sha1").cloned();
         jobs.push(Job { url, dest, sha1 });
         count += 1;
     }
-    println!("下载 {} 个文件...", count);
+    crate::util::info(format!("downloading {count} files..."));
     dl.download_many(jobs).await?;
 
-    // overrides 解压
     extract_overrides(&mut zip, dir, "overrides")?;
 
-    // 写 [modpack] 段
+    // Resolve per-mod environment metadata (client-only mods must never reach a dedicated server)
+    let sides = resolve_mrpack_sides(dl, &idx.files).await;
+
+    // Generate mcv.lock for mrpack
+    let mut lock = crate::core::lock::Lock::load_or_new(dir)?;
+    lock.minecraft.id = minecraft.clone();
+    for f in &idx.files {
+        let filename = f.path.rsplit('/').next().unwrap_or(&f.path).to_string();
+        let path = f
+            .path
+            .trim_end_matches(&filename)
+            .trim_end_matches('/')
+            .to_string();
+        let sha1 = f.hashes.get("sha1").cloned().unwrap_or_default();
+        let url = f.downloads.first().cloned().unwrap_or_default();
+        let (project_id, version_id) = parse_modrinth_url(&url);
+        let side = sides
+            .get(&project_id)
+            .cloned()
+            .unwrap_or_else(|| pack_env_side(f.env.as_ref()));
+        lock.mods.push(crate::core::lock::LockedMod {
+            slug: project_id.clone(),
+            project_id,
+            version_id,
+            name: filename.clone(),
+            filename,
+            sha1,
+            url,
+            size: 0,
+            path: if path.is_empty() {
+                "mods".to_string()
+            } else {
+                path
+            },
+            declared: false,
+            dependencies: Vec::new(),
+            side,
+        });
+    }
+    let client_only = lock.mods.iter().filter(|m| m.side == "client").count();
+    crate::util::info(format!(
+        "indexed {} mods ({} client-only, will be excluded from dedicated servers)",
+        lock.mods.len(),
+        client_only
+    ));
+    lock.save(dir)?;
+
     let mut inst = Instance::load(dir)?;
     inst.modpack = Some(ModpackSection {
         source: "modrinth".to_string(),
@@ -145,7 +301,7 @@ async fn install_mrpack(dl: &Downloader, dir: &Path, zip_path: &Path) -> Result<
         version: idx.version_id.clone(),
     });
     inst.save(dir)?;
-    println!("整合包安装完成");
+    crate::util::info("modpack installation complete.");
     Ok(())
 }
 
@@ -157,9 +313,9 @@ async fn install_curseforge(dl: &Downloader, dir: &Path, zip_path: &Path) -> Res
     zip.by_name("manifest.json")?
         .read_to_string(&mut manifest_text)?;
     let manifest: CurseManifest =
-        serde_json::from_str(&manifest_text).context("解析 manifest.json")?;
+        serde_json::from_str(&manifest_text).context("failed to parse manifest.json")?;
 
-    println!("整合包: {} {}", manifest.name, manifest.version);
+    crate::util::info(format!("modpack: {} {}", manifest.name, manifest.version));
     let loader = manifest
         .minecraft
         .mod_loaders
@@ -169,7 +325,7 @@ async fn install_curseforge(dl: &Downloader, dir: &Path, zip_path: &Path) -> Res
         .unwrap_or_default();
     let loader_clean = match loader.split('-').next() {
         Some("neoforge") => "neoforge",
-        Some("forge") => bail!("暂不支持 Forge 整合包（M2 只做 Fabric/NeoForge）"),
+        Some("forge") => bail!("Forge modpacks are not yet supported (Fabric/NeoForge only)"),
         Some("fabric") => "fabric",
         _ => "none",
     };
@@ -180,12 +336,11 @@ async fn install_curseforge(dl: &Downloader, dir: &Path, zip_path: &Path) -> Res
         loader_clean.to_string(),
     );
     inst.save(dir)?;
-    println!(
-        "已建实例（mc={}，loader={loader_clean}）",
+    crate::util::info(format!(
+        "created instance (mc={}, loader={loader_clean})",
         manifest.minecraft.version
-    );
+    ));
 
-    // 下载：key 优先 → 公共代理兜底
     let mut jobs = Vec::new();
     for f in &manifest.files {
         let url = curseforge_download_url(dl, &cfg, f.project_id, f.file_id).await?;
@@ -202,10 +357,37 @@ async fn install_curseforge(dl: &Downloader, dir: &Path, zip_path: &Path) -> Res
             sha1: None,
         });
     }
-    println!("下载 {} 个文件...", jobs.len());
-    dl.download_many(jobs).await?;
+    crate::util::info(format!("downloading {} files...", jobs.len()));
+    dl.download_many(jobs.clone()).await?;
 
     extract_overrides(&mut zip, dir, "overrides")?;
+
+    // Generate mcv.lock for CurseForge modpack
+    let mut lock = crate::core::lock::Lock::load_or_new(dir)?;
+    lock.minecraft.id = manifest.minecraft.version.clone();
+    for job in &jobs {
+        let filename = job
+            .dest
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let sha1 = crate::util::sha1_file(&job.dest).unwrap_or_default();
+        lock.mods.push(crate::core::lock::LockedMod {
+            slug: filename.clone(),
+            project_id: String::new(),
+            version_id: String::new(),
+            name: filename.clone(),
+            filename,
+            sha1,
+            url: job.url.clone(),
+            size: 0,
+            path: "mods".to_string(),
+            declared: false,
+            dependencies: Vec::new(),
+            side: "both".to_string(),
+        });
+    }
+    lock.save(dir)?;
 
     let mut inst = Instance::load(dir)?;
     inst.modpack = Some(ModpackSection {
@@ -214,7 +396,7 @@ async fn install_curseforge(dl: &Downloader, dir: &Path, zip_path: &Path) -> Res
         version: manifest.version.clone(),
     });
     inst.save(dir)?;
-    println!("整合包安装完成");
+    crate::util::info("modpack installation complete.");
     Ok(())
 }
 
@@ -310,7 +492,7 @@ fn extract_overrides(
         extracted += 1;
     }
     if extracted > 0 {
-        println!("已解压 overrides（{extracted} 个文件）");
+        crate::util::info(format!("extracted overrides ({extracted} files)"));
     }
     Ok(())
 }

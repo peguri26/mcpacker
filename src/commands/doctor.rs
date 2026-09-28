@@ -6,7 +6,7 @@ use crate::core::config::Config;
 use crate::core::instance::Instance;
 use crate::core::lock::Lock;
 
-/// 环境诊断：Java 匹配 / 令牌 / 重复 mod / 配置
+/// Environment diagnosis: Java match / token validity / duplicate mods / config
 pub async fn run(json: bool) -> Result<()> {
     let dir = std::env::current_dir()?;
     let _inst = Instance::load(&dir)?;
@@ -21,7 +21,7 @@ pub async fn run(json: bool) -> Result<()> {
         items.push(serde_json::json!({ "status": status, "message": msg }));
     };
 
-    // 1. Java 匹配（版本链要求的 major vs 可用）
+    // 1. Java matching
     let major = match crate::launch::load_chain(&lock.minecraft.id) {
         Ok(chain) => crate::launch::merge(&chain)
             .ok()
@@ -31,13 +31,21 @@ pub async fn run(json: bool) -> Result<()> {
     };
     match crate::java::resolve_java(major) {
         Ok(p) => report("ok", format!("Java {major}: {}", p.display()), None),
-        Err(e) => report("error", e.to_string(), Some(format!("Java {major} 缺失"))),
+        Err(e) => report(
+            "error",
+            e.to_string(),
+            Some(format!("Java {major} missing")),
+        ),
     }
 
-    // 2. 令牌
+    // 2. Account tokens
     let auth = crate::auth::load_auth();
     if auth.accounts.is_empty() {
-        report("warn", "未登录账号（离线模式可用）".to_string(), None);
+        report(
+            "warn",
+            "no accounts logged in (offline mode available)".to_string(),
+            None,
+        );
     } else {
         for (name, acc) in &auth.accounts {
             let now = std::time::SystemTime::now()
@@ -48,16 +56,16 @@ pub async fn run(json: bool) -> Result<()> {
             if expired {
                 report(
                     "warn",
-                    format!("账号 {name} 令牌已过期（运行时自动刷新）"),
+                    format!("account '{name}' token is expired (will auto-refresh on launch)"),
                     None,
                 );
             } else {
-                report("ok", format!("账号 {name}"), None);
+                report("ok", format!("account '{name}' token is valid"), None);
             }
         }
     }
 
-    // 3. 重复 mod 检测（mods/ 下同名不同版本）
+    // 3. Duplicate mod detection
     let mut by_stem: HashMap<String, Vec<String>> = HashMap::new();
     if let Ok(entries) = std::fs::read_dir(dir.join("mods")) {
         for e in entries.flatten() {
@@ -75,19 +83,19 @@ pub async fn run(json: bool) -> Result<()> {
     }
     let dupes: Vec<&Vec<String>> = by_stem.values().filter(|v| v.len() > 1).collect();
     if dupes.is_empty() {
-        report("ok", "mods/ 无重复".to_string(), None);
+        report("ok", "mods/ has no duplicates".to_string(), None);
     } else {
         for d in &dupes {
             let joined = d.join(" / ");
             report(
                 "error",
-                format!("疑似重复: {joined}"),
-                Some(format!("重复 mod: {joined}")),
+                format!("suspected duplicate mods: {joined}"),
+                Some(format!("duplicate mod: {joined}")),
             );
         }
     }
 
-    // 4. 配置
+    // 4. Configuration
     report(
         "ok",
         format!("mirror={} concurrency={}", cfg.mirror, cfg.concurrency),
@@ -96,26 +104,27 @@ pub async fn run(json: bool) -> Result<()> {
     if cfg.curseforge_key.is_empty() {
         report(
             "warn",
-            "未配置 curseforge-key（CurseForge 整合包走公共代理）".to_string(),
+            "curseforge-key is not configured (CurseForge modpacks fall back to public proxy)"
+                .to_string(),
             None,
         );
     }
-    report("ok", format!("lock: {} 个 mod", lock.mods.len()), None);
+    report("ok", format!("lock: {} mods", lock.mods.len()), None);
 
     if json {
         let v = serde_json::json!({ "issues": issues, "ok": issues.is_empty(), "checks": items });
         println!("{}", serde_json::to_string_pretty(&v)?);
     } else {
         for i in &items {
-            let mark = match i["status"].as_str().unwrap_or("") {
-                "ok" => "✓",
-                "error" => "✗",
-                _ => "△",
+            let msg = i["message"].as_str().unwrap_or("");
+            match i["status"].as_str().unwrap_or("") {
+                "ok" => crate::util::info(msg),
+                "error" => crate::util::error(msg),
+                _ => crate::util::warn(msg),
             };
-            println!("{mark} {}", i["message"].as_str().unwrap_or(""));
         }
         if !issues.is_empty() {
-            println!("发现 {} 个问题", issues.len());
+            crate::util::warn(format!("found {} issues", issues.len()));
         }
     }
     Ok(())

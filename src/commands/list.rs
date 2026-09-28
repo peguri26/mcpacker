@@ -23,7 +23,7 @@ pub async fn versions(json: bool) -> Result<()> {
     if json {
         println!("{}", serde_json::to_string_pretty(&list)?);
     } else if list.is_empty() {
-        println!("缓存中没有已安装版本（运行 mcv install <版本>）");
+        crate::util::info("no installed versions in cache (run 'mcv install <version>')");
     } else {
         for v in &list {
             println!("{v}");
@@ -33,34 +33,56 @@ pub async fn versions(json: bool) -> Result<()> {
 }
 
 pub async fn instances(json: bool) -> Result<()> {
-    let dir = std::env::current_dir()?;
-    match Instance::load(&dir) {
-        Ok(inst) => {
-            if json {
-                let v = serde_json::json!([{
-                    "path": dir.display().to_string(),
+    let mut reg = crate::core::registry::InstanceRegistry::load();
+    let dirs = reg.active_dirs();
+
+    let mut list = Vec::new();
+    for d in &dirs {
+        if let Ok(inst) = Instance::load(d) {
+            list.push((d.clone(), inst));
+        }
+    }
+
+    // Also check current directory if not already in list
+    if let Ok(cur_dir) = std::env::current_dir()
+        && let Ok(cur_inst) = Instance::load(&cur_dir)
+        && !list.iter().any(|(d, _)| d == &cur_dir)
+    {
+        list.push((cur_dir, cur_inst));
+    }
+
+    if json {
+        let items: Vec<serde_json::Value> = list
+            .iter()
+            .map(|(d, inst)| {
+                serde_json::json!({
+                    "path": d.display().to_string(),
                     "name": inst.instance.name,
                     "minecraft": inst.instance.minecraft,
                     "loader": inst.instance.loader,
-                }]);
-                println!("{}", serde_json::to_string_pretty(&v)?);
-            } else {
-                println!(
-                    "{}（{}，mc={}，loader={}）",
-                    inst.instance.name,
-                    dir.display(),
-                    inst.instance.minecraft,
-                    inst.instance.loader
-                );
-            }
-        }
-        Err(_) => {
-            if json {
-                println!("[]");
-            } else {
-                println!("当前目录不是 mcv 实例（先运行 mcv init）");
-            }
-        }
+                })
+            })
+            .collect();
+        println!("{}", serde_json::to_string_pretty(&items)?);
+        return Ok(());
+    }
+
+    if list.is_empty() {
+        crate::util::info(
+            "no registered mcv instances found (run 'mcv init' in a project directory)",
+        );
+        return Ok(());
+    }
+
+    crate::util::info(format!("registered instances ({}):", list.len()));
+    for (d, inst) in &list {
+        println!(
+            "  {} ({}, mc={}, loader={})",
+            inst.instance.name,
+            d.display(),
+            inst.instance.minecraft,
+            inst.instance.loader
+        );
     }
     Ok(())
 }
@@ -81,10 +103,10 @@ pub async fn all(json: bool) -> Result<()> {
         println!("{}", serde_json::to_string_pretty(&out)?);
         return Ok(());
     }
-    println!("== 缓存版本 ==");
+    crate::util::info("== Cached Versions ==");
     versions(false).await?;
     println!();
-    println!("== 实例 ==");
+    crate::util::info("== Instances ==");
     instances(false).await?;
     Ok(())
 }

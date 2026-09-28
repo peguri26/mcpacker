@@ -12,7 +12,7 @@ use crate::util;
 
 pub async fn run(offline: bool, account: Option<&str>, username: Option<&str>) -> Result<()> {
     if !offline && username.is_some() {
-        bail!("--username 仅在 --offline 模式下使用");
+        bail!("--username can only be used with --offline mode");
     }
     let dir = std::env::current_dir()?;
     let inst = Instance::load(&dir)?;
@@ -20,11 +20,11 @@ pub async fn run(offline: bool, account: Option<&str>, username: Option<&str>) -
     let cfg = Config::load()?;
     let dl = Downloader::new(&cfg);
 
-    // 1. 确保 vanilla 版本已安装（幂等），得到具体版本 id
+    // 1. Ensure vanilla version is installed
     let vanilla =
         crate::commands::install::ensure_version(&dl, &inst.instance.minecraft, None).await?;
 
-    // 1b. 加载器（M2）：fabric / neoforge，幂等；root id = 补丁版本 id
+    // 1b. Ensure loader is installed
     let root_id = match inst.instance.loader.as_str() {
         "none" => vanilla.id.clone(),
         "fabric" => {
@@ -45,10 +45,10 @@ pub async fn run(offline: bool, account: Option<&str>, username: Option<&str>) -
             .await?
             .id
         }
-        other => bail!("未知加载器: {other}"),
+        other => bail!("unknown loader: {other}"),
     };
 
-    // 2. 写 lock（游戏版本 + client jar sha1）
+    // 2. Write lockfile
     let client_sha1 = vanilla
         .downloads
         .client
@@ -57,7 +57,7 @@ pub async fn run(offline: bool, account: Option<&str>, username: Option<&str>) -
         .unwrap_or_default();
     Lock::new(&root_id, &client_sha1).save(&dir)?;
 
-    // 3. 账号（离线 / 微软，过期自动刷新）
+    // 3. Account
     let auth_info = if offline {
         AuthInfo {
             username: username.unwrap_or("Steve").to_string(),
@@ -76,27 +76,27 @@ pub async fn run(offline: bool, account: Option<&str>, username: Option<&str>) -
         }
     };
 
-    // 4. 继承链合并 + 游戏资源补齐
+    // 4. Merge chain and ensure assets
     let chain = launch::load_chain(&root_id)?;
     let merged = launch::merge(&chain)?;
     let asset_index = merged
         .asset_index
         .clone()
-        .context("版本链缺少 assetIndex")?;
+        .context("version chain missing assetIndex")?;
     let index_path = paths::assets_indexes_dir().join(format!("{}.json", asset_index.id));
     if !index_path.exists() {
         bail!(
-            "资源索引缺失: {}（运行 mcv install {}）",
+            "asset index missing: {} (run 'mcv install {}')",
             index_path.display(),
             asset_index.id
         );
     }
     assets::ensure_assets(&dl, &index_path, &asset_index.id).await?;
 
-    // 5. 启动
+    // 5. Launch
     let code = launch::launch(&dl, &merged, &inst, &dir, &cfg, &auth_info).await?;
     if code != 0 {
-        bail!("游戏退出（退出码 {code}）");
+        bail!("game process exited with code {code}");
     }
     Ok(())
 }

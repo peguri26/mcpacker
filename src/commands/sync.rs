@@ -5,7 +5,7 @@ use crate::core::instance::Instance;
 use crate::core::lock::Lock;
 use crate::net::download::{Downloader, Job};
 
-/// 按 lock 补全实例缺失/损坏的 mod 文件
+/// Sync instance files against mcv.lock
 pub async fn run() -> Result<()> {
     let dir = std::env::current_dir()?;
     let _inst = Instance::load(&dir)?;
@@ -24,7 +24,10 @@ pub async fn run() -> Result<()> {
         };
         if !ok {
             if m.url.is_empty() {
-                println!("跳过本地文件（无下载源）: {}", m.filename);
+                crate::util::info(format!(
+                    "skipping local file (no download URL): {}",
+                    m.filename
+                ));
                 continue;
             }
             jobs.push(Job {
@@ -36,11 +39,11 @@ pub async fn run() -> Result<()> {
         }
     }
     if jobs.is_empty() {
-        println!("全部 mod 已就绪");
+        crate::util::info("all mods are up to date and in sync");
         return Ok(());
     }
-    println!("补全 {missing} 个文件...");
+    crate::util::info(format!("syncing {missing} missing or corrupted files..."));
     dl.download_many(jobs).await?;
-    println!("完成");
+    crate::util::info("sync complete.");
     Ok(())
 }

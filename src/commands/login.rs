@@ -4,7 +4,7 @@ use crate::auth;
 
 pub async fn login() -> Result<()> {
     let name = auth::login().await?;
-    println!("登录成功: {name}");
+    crate::util::info(format!("successfully logged in: {name}"));
     Ok(())
 }
 
@@ -14,19 +14,19 @@ pub async fn logout(all: bool, name: Option<&str>) -> Result<()> {
         (true, _) => {
             auth.accounts.clear();
             auth.active = None;
-            println!("已退出全部账号");
+            crate::util::info("logged out from all accounts");
         }
         (false, Some(n)) => {
             if auth.accounts.remove(n).is_none() {
-                anyhow::bail!("账号 {n} 不存在");
+                anyhow::bail!("account '{n}' not found");
             }
             if auth.active.as_deref() == Some(n) {
                 auth.active = None;
             }
-            println!("已退出: {n}");
+            crate::util::info(format!("logged out from: {n}"));
         }
         (false, None) => {
-            anyhow::bail!("用法: mcv logout <账号名> 或 mcv logout --all");
+            anyhow::bail!("usage: mcv logout <username> or mcv logout --all");
         }
     }
     auth::save_auth(&auth)?;
@@ -53,12 +53,12 @@ pub async fn accounts(json: bool) -> Result<()> {
         return Ok(());
     }
     if auth.accounts.is_empty() {
-        println!("未登录任何账号（mcv login 登录，或 mcv run --offline 离线启动）");
+        crate::util::info("no accounts logged in (run 'mcv login' or use 'mcv run --offline')");
         return Ok(());
     }
     for (name, acc) in &auth.accounts {
         let active = if auth.active.as_deref() == Some(name) {
-            "（当前）"
+            " (active)"
         } else {
             ""
         };

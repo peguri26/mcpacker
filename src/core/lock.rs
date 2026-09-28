@@ -4,7 +4,7 @@ use std::path::Path;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
-/// 实例目录内的 mcv.lock（机读：游戏版本 + mod 精确锁定）
+/// Instance lockfile mcv.lock (machine-readable)
 #[derive(Serialize, Deserialize, Clone)]
 pub struct Lock {
     pub version: u32,
@@ -16,11 +16,11 @@ pub struct Lock {
 #[derive(Serialize, Deserialize, Clone)]
 pub struct MinecraftLock {
     pub id: String,
-    /// client jar 的 sha1
+    /// SHA-1 checksum of client jar
     pub sha1: String,
 }
 
-/// 一个锁定的 mod 文件（含传递依赖）
+/// A locked mod entry (including transitive dependencies)
 #[derive(Serialize, Deserialize, Clone)]
 pub struct LockedMod {
     pub slug: String,
@@ -31,11 +31,21 @@ pub struct LockedMod {
     pub sha1: String,
     pub url: String,
     pub size: i64,
-    /// 落位目录：mods / resourcepacks / shaderpacks
+    /// Destination directory: mods / resourcepacks / shaderpacks
     pub path: String,
-    /// 是否直接在 mcv.toml [dependencies] 声明（false = 传递依赖）
+    /// Whether directly declared in mcv.toml [dependencies]
     #[serde(default)]
     pub declared: bool,
+    /// Slugs of direct required dependencies
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dependencies: Vec<String>,
+    /// Environment compatibility: "both" | "client" | "server"
+    #[serde(default = "default_both")]
+    pub side: String,
+}
+
+fn default_both() -> String {
+    "both".to_string()
 }
 
 pub fn lock_file(dir: &Path) -> std::path::PathBuf {
@@ -57,20 +67,20 @@ impl Lock {
     pub fn load(dir: &Path) -> Result<Self> {
         let path = lock_file(dir);
         if !path.exists() {
-            bail!("未找到 {}（先运行 mcv lock）", path.display());
+            bail!("{} not found (run 'mcv lock' first)", path.display());
         }
-        let text = fs::read_to_string(&path).context("读取 mcv.lock")?;
-        let lock: Lock = toml::from_str(&text).context("解析 mcv.lock")?;
+        let text = fs::read_to_string(&path).context("failed to read mcv.lock")?;
+        let lock: Lock = toml::from_str(&text).context("failed to parse mcv.lock")?;
         Ok(lock)
     }
 
     pub fn save(&self, dir: &Path) -> Result<()> {
         let text = toml::to_string_pretty(self)?;
-        fs::write(lock_file(dir), text).context("写入 mcv.lock")?;
+        fs::write(lock_file(dir), text).context("failed to write mcv.lock")?;
         Ok(())
     }
 
-    /// 读取或新建（不存在时用默认空结构，save 时补齐 minecraft 字段）
+    /// Load or create default lock structure
     pub fn load_or_new(dir: &Path) -> Result<Self> {
         match Self::load(dir) {
             Ok(l) => Ok(l),

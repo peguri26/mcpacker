@@ -21,7 +21,7 @@ pub async fn run(target: String, r#type: Option<&str>, no_deps: bool, no_save: b
         let subdir = r#type.unwrap_or("mods");
         let dest = dir.join(subdir).join(
             p.file_name()
-                .context("无效的文件名")?
+                .context("invalid file name")?
                 .to_string_lossy()
                 .to_string(),
         );
@@ -40,31 +40,34 @@ pub async fn run(target: String, r#type: Option<&str>, no_deps: bool, no_save: b
             size: 0,
             path: subdir.to_string(),
             declared: false,
+            dependencies: Vec::new(),
+            side: "both".to_string(),
         });
         lock.save(&dir)?;
-        println!("已添加本地文件: {}", dest.display());
+        crate::util::info(format!("added local file: {}", dest.display()));
         return Ok(());
     }
 
-    // 在线 slug（Modrinth）
+    // Online slug (Modrinth)
     let loader = inst.instance.loader.clone();
     if loader == "none" {
         bail!(
-            "实例没有加载器（mcv.toml loader），Modrinth 按加载器筛选版本。请先设置 fabric 或 neoforge"
+            "instance has no mod loader configured (mcv.toml loader). Set 'fabric' or 'neoforge' first."
         );
     }
-    // 具体 mc 版本（解析 latest-* / 范围）
+    // Specific MC version
     let vanilla =
         crate::commands::install::ensure_version(&dl, &inst.instance.minecraft, None).await?;
     let mc_version = vanilla.id.clone();
-    let version_range = "*"; // 默认最新，精确锁定靠 lock
-    // 资源包/光影的 loader 是 iris/optifine 等，不按实例加载器过滤
+    let version_range = "*";
     let resolve_loader = match r#type {
         Some("shader") | Some("resourcepack") => "none",
         _ => &loader,
     };
 
-    println!("解析 {target}（mc={mc_version}，loader={resolve_loader}）...");
+    crate::util::info(format!(
+        "resolving {target} (mc={mc_version}, loader={resolve_loader})..."
+    ));
     let resolved =
         modrinth::resolve(&dl, &target, resolve_loader, &mc_version, version_range).await?;
 
@@ -84,12 +87,26 @@ pub async fn run(target: String, r#type: Option<&str>, no_deps: bool, no_save: b
     }
     dl.download_many(jobs).await?;
 
-    // 写 lock（保留现有；直接声明的标记 declared）
+    // 写 toml 声明
+    if !no_save {
+        inst.dependencies
+            .insert(resolved.declared.slug.clone(), "*".to_string());
+        inst.save(&dir)?;
+    }
+
+    // 写 lock（保留现有；直接声明的标记 declared，清理旧版本文件）
     let mut lock = Lock::load_or_new(&dir)?;
     for m in &all {
         let mut m = m.clone();
-        m.declared = m.slug == resolved.declared.slug;
+        m.declared = inst.dependencies.contains_key(&m.slug) || m.slug == resolved.declared.slug;
         if let Some(existing) = lock.mods.iter_mut().find(|e| e.slug == m.slug) {
+            // 版本升级/替换时，清理同 mod 旧文件
+            if existing.filename != m.filename {
+                let old_file = dir.join(&existing.path).join(&existing.filename);
+                if old_file.exists() {
+                    let _ = std::fs::remove_file(&old_file);
+                }
+            }
             *existing = m;
         } else {
             lock.mods.push(m);
@@ -97,20 +114,11 @@ pub async fn run(target: String, r#type: Option<&str>, no_deps: bool, no_save: b
     }
     lock.save(&dir)?;
 
-    // 写 toml 声明
-    if !no_save {
-        let mut declared = resolved.declared.clone();
-        declared.declared = true;
-        inst.dependencies
-            .insert(declared.slug.clone(), "*".to_string());
-        inst.save(&dir)?;
-    }
-
-    println!(
-        "已添加 {}（{} 个文件，含 {} 个传递依赖）",
+    crate::util::info(format!(
+        "added {} ({} files, {} transitive dependencies)",
         resolved.declared.name,
         all.len(),
         all.len() - 1
-    );
+    ));
     Ok(())
 }

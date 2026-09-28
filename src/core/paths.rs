@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-/// mcv 全局目录 ~/.mcv
+/// mcv global home directory ~/.mcv
 pub fn mcv_home() -> PathBuf {
     dirs::home_dir()
         .unwrap_or_else(|| PathBuf::from("."))
@@ -13,6 +13,10 @@ pub fn config_file() -> PathBuf {
 
 pub fn auth_file() -> PathBuf {
     mcv_home().join("auth.json")
+}
+
+pub fn instances_file() -> PathBuf {
+    mcv_home().join("instances.toml")
 }
 
 pub fn cache_dir() -> PathBuf {
@@ -43,7 +47,7 @@ pub fn natives_dir() -> PathBuf {
     cache_dir().join("natives")
 }
 
-/// cache/logging/<version_id>-<sha1前12>.xml（log4j 配置）
+/// cache/logging/<version_id>-<sha1_prefix_12>.xml (log4j config)
 pub fn logging_path(version_id: &str, sha1: &str) -> PathBuf {
     cache_dir()
         .join("logging")

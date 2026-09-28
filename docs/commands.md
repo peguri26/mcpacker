@@ -1,100 +1,134 @@
-# mcv 命令参考文档
+# mcv Command Reference Manual
 
-所有命令在实例目录内执行（`mcv run` 等依赖 `mcv.toml` 的命令），除特别说明外。
-查询类命令支持 `--json` 输出（英文 key）。退出码：成功 `0`，失败非 `0`。
+All commands operate inside an instance directory (commands depending on `mcv.toml` such as `mcv run`), unless specified otherwise.
+Query commands support `--json` structured output with english keys. Exit codes: `0` for success, non-zero for failures.
 
 ---
 
-## 全局选项
+## Global Options
 
-| 选项 | 说明 |
+| Option | Description |
 |---|---|
-| `--help` / `-h` | 帮助 |
-| `--version` / `-V` | 版本号 |
-| `--json` | JSON 输出（查询类命令），key 为英文，值保持原始数据 |
+| `--help` / `-h` | Show help manual |
+| `--version` / `-V` | Show version |
+| `--json` | Output in JSON format (query commands), keeps raw data values |
 
 ---
 
 ## mcv init
 
-在当前目录创建实例。
+Create a new instance in the current directory.
 
 ```bash
-mcv init [--name <名称>] [--mc <版本>] [--loader <none|fabric|neoforge>]
+mcv init [--name <name>] [--mc <version>] [--loader <none|fabric|neoforge>]
 ```
 
-行为：
+Behavior:
 
-- 目录已存在 `mcv.toml` 时报错退出（不覆盖）
-- 生成 `mcv.toml`：`minecraft` 默认 `latest-release`，`loader` 默认 `none`
-- 不下载任何文件（下载由 `mcv install` / `mcv sync` 完成）
+- Exits with an error if `mcv.toml` already exists (does not overwrite).
+- Generates `mcv.toml`: `minecraft` defaults to `latest-release`, `loader` defaults to `none`.
+- Does not download any files (downloads are handled on demand by `mcv install` / `mcv sync` / `mcv run`).
 
-示例：
+Examples:
 
 ```bash
-mcv init --name 我的整合包 --mc 26.2 --loader neoforge
+mcv init --name "My Modpack" --mc 1.21.1 --loader fabric
 ```
 
 ---
 
 ## mcv install
 
-下载游戏版本到全局缓存（versions + client jar + libraries + assets 索引）。
+Download Minecraft game version into global cache (versions + client jar + libraries + assets index).
 
 ```bash
-mcv install <版本> [--type <release|snapshot>]
+mcv install <version|pack-path|url> [--type <release|snapshot>]
 ```
 
-版本参数：
+Version arguments:
 
-- 具体版本：`26.2`、`1.21.1`
-- 关键字：`latest-release`（默认）、`latest-snapshot`
-- 范围：`26.x`（最新匹配）
+- Concrete version: `1.21.1`, `1.20.4`
+- Keywords: `latest-release` (default), `latest-snapshot`
+- Ranges: `26.x` (matches latest matching release)
+- Modpack file or URL: `.mrpack`, CurseForge `.zip`, or HTTP download URL
 
-行为：
+Behavior:
 
-- 读 `version_manifest_v2.json` 找版本 → 下载版本 JSON → 并行下载 client jar 与全部 libraries（按 sha1 校验，已存在且正确则跳过）
-- 下载资源索引（assets index），资源文件按需下载（首次启动时补齐）
-- 不修改任何实例
+- Reads `version_manifest_v2.json` -> downloads version JSON -> parallel downloads client jar and all libraries (verified with SHA-1, skips if already present and valid).
+- Downloads assets index; sound and texture objects are downloaded on demand or completed on first run.
 
-示例：
+Examples:
 
 ```bash
-mcv install 26.2
-mcv install latest-snapshot --type snapshot
+mcv install 1.21.1
+mcv install ./origins-modpack.mrpack
+```
+
+---
+
+## mcv search
+
+Search mods on Modrinth interactively with fzf-style two-pane TUI and install directly.
+
+```bash
+mcv search [query] [--limit <n>] [--loader <loader>] [--mc <version>] [--plain]
+```
+
+Options:
+
+- `[query]`: Search keyword (empty to browse popular optimization/utility mods).
+- `--limit`: Maximum number of results to fetch (default `20`).
+- `--loader`: Override loader filter (defaults to current instance `loader`).
+- `--mc`: Override Minecraft version filter (defaults to current instance `minecraft`).
+- `--plain`: Output results as plain text list instead of launching TUI.
+
+Interactive TUI Controls:
+
+- `[↑ / ↓ / j / k]`: Navigate results list.
+- `[Enter]`: Install selected mod into current instance (in list mode) / Submit search query (in input mode).
+- `[/]`: Focus search bar to type a new query.
+- `[Tab]`: Switch focus between search bar and results list.
+- `[Esc / q]`: Exit.
+
+Examples:
+
+```bash
+mcv search
+mcv search sodium
+mcv search shaders --plain
 ```
 
 ---
 
 ## mcv add
 
-添加 Mod / 资源包 / 光影 / 本地文件到实例。
+Add mod, resource pack, shader pack, or local jar file to instance.
 
 ```bash
-mcv add <slug|本地路径|URL> [--type <mod|resourcepack|shader>] [--no-deps] [--save]
+mcv add <slug|local_path|url> [--type <mod|resourcepack|shader>] [--no-deps] [--no-save]
 ```
 
-- `<slug>`：Modrinth 项目 slug（如 `sodium`），默认 `--type mod`
-- `<本地路径>`：本地 jar 文件，直接复制进 `mods/`（或对应目录），写入 lock（sha1）
-- `--type`：`mod`（默认）、`resourcepack`、`shader`，决定文件落位 `mods/` / `resourcepacks/` / `shaderpacks/`
-- `--no-deps`：跳过 required 依赖解析
-- `--save`：默认行为——写 `mcv.toml` 声明并执行锁定；`--no-save` 则只下载不声明
+- `<slug>`: Modrinth project slug (e.g. `sodium`).
+- `<local_path>`: Local `.jar` file path, copied to `mods/` and recorded into `mcv.lock`.
+- `--type`: Target type: `mod` (default), `resourcepack`, `shader`.
+- `--no-deps`: Skip recursive resolution of required dependencies.
+- `--no-save`: Download and lock only without writing to `mcv.toml [dependencies]`.
 
-行为（在线源）：
+Behavior:
 
-1. 查询 Modrinth：`GET /v2/project/<slug>` → versions 列表
-2. 按实例加载器（fabric / neoforge / none）与游戏版本过滤
-3. 选择匹配声明范围的版本，取 `files[0]`（url + sha1 + size）
-4. 递归解析 required 依赖（`dependencies[].dependency_type == "required"`），optional 依赖记录并提示"未安装"
-5. 并行下载（sha1 校验）到实例对应目录
-6. 写声明（范围）并锁定（精确）
+1. Queries Modrinth v2 API with loader and MC version filtering.
+2. Matches target version range, selecting primary artifact.
+3. Recursively resolves `required` dependencies with project ID deduplication.
+4. Concurrently downloads files with SHA-1 verification.
+5. Cleans up older jar files of the same mod if replacing/upgrading.
+6. Writes declared dependency to `mcv.toml` and updates `mcv.lock`.
 
-示例：
+Examples:
 
 ```bash
 mcv add sodium
 mcv add fabric-api --no-deps
-mcv add ./localmod.jar
+mcv add ./my-custom-mod.jar
 mcv add iris --type shader
 ```
 
@@ -102,219 +136,245 @@ mcv add iris --type shader
 
 ## mcv remove
 
-从实例移除 Mod / 资源包 / 光影。
+Remove a mod from the instance.
 
 ```bash
-mcv remove <slug|文件名>
+mcv remove <slug|filename>
 ```
 
-行为：
+Behavior:
 
-- 删除对应文件（`mods/`、`resourcepacks/`、`shaderpacks/` 下）
-- 从 `mcv.toml` 声明移除；传递依赖在无其他引用时一并移除（`--no-deps` 可保留文件）
-- 重新锁定
+- Deletes the file from disk (`mods/`, `resourcepacks/`, `shaderpacks/`).
+- Removes the entry from `mcv.toml` `[dependencies]`.
+- Updates `mcv.lock`.
 
 ---
 
 ## mcv lock
 
-解析并生成 `mcv.lock`。
+Resolve dependencies and generate or refresh `mcv.lock`.
 
 ```bash
-mcv lock [--update <目标>]
+mcv lock [--update <target>]
 ```
 
-行为：
+Behavior:
 
-- 读取 `mcv.toml` 声明 → 解析所有依赖（含传递）→ 选定精确版本 → 写 `mcv.lock`
-- 所有库与 mod 记录 sha1 / url / size
-- `--update`：对指定目标忽略 lock 缓存重新解析（升级通道）
+- Reads `mcv.toml` declarations -> resolves dependencies with deduplication -> selects exact versions -> writes `mcv.lock`.
+- `--update <target>`: Ignore cached lock for the specified mod and re-resolve to latest compatible version.
 
 ---
 
 ## mcv sync
 
-按 `mcv.lock` 补全实例缺失文件。
+Synchronize and complete missing or corrupted instance files against `mcv.lock`.
 
 ```bash
 mcv sync
 ```
 
-行为：
+---
 
-- 对照 lock 检查实例 `mods/`、`resourcepacks/`、`shaderpacks/` 与全局缓存
-- 缺失/损坏（sha1 不符）的下载补全；多余文件不删（只报告）
-- 无 lock 时先执行 `mcv lock`
+## mcv tree
+
+Display the dependency tree of the instance (similar to `cargo tree`).
+
+```bash
+mcv tree [--invert] [--depth <n>] [--no-dedupe] [--json]
+```
+
+Options:
+
+- `--invert` / `-i`: Invert tree to show what depends on what (inverse dependency tree).
+- `--depth` / `-d <n>`: Maximum display depth.
+- `--no-dedupe`: Do not deduplicate repeated dependency nodes (by default repeated branches are collapsed with `(*)`).
+- `--json`: Output full tree in structured JSON format.
+
+Examples:
+
+```bash
+mcv tree
+mcv tree --depth 2
+mcv tree -i
+```
 
 ---
 
 ## mcv run
 
-启动游戏。
+Launch Minecraft game client.
 
 ```bash
-mcv run [--offline] [--account <名称>] [--username <名称>]
+mcv run [--offline] [--account <name>] [--username <name>]
 ```
 
-选项：
+Options:
 
-- `--offline`：离线模式（自定 username + 生成 UUID，不校验账号）
-- `--account`：使用指定账号（`mcv accounts` 列出）；默认用最近登录账号
-- `--username`：离线模式下的游戏名
+- `--offline`: Offline mode (custom username and auto-generated UUID v4, skips Microsoft authentication).
+- `--account`: Use specified account name (from `mcv accounts`). Defaults to active / most recently used.
+- `--username`: In-game username under offline mode.
 
-行为（完整流程）：
+Behavior:
 
-1. 检查 `mcv.toml` / `mcv.lock` 存在，缺失时提示 `mcv init` / `mcv lock`
-2. 确保游戏版本已安装（未装则自动 `mcv install`）
-3. 加载器未安装时自动安装（Fabric/NeoForge 流程见 PRD 5.2）
-4. 递归合并继承链版本 JSON → 平台规则过滤 libraries → 解压 natives 进缓存
-5. 按 `javaVersion.majorVersion` 匹配 Java：`~/.mcv/java/` → 系统检测 → 提示 `mcv java install`
-6. 组装 JVM 参数：内存（`[launch].memory`，默认 2G）→ classpath → natives → `[launch].jvm-args` → 游戏参数（`--gameDir` 实例目录、`--assetsDir` 缓存、`--assetIndex`、`--version`、`--accessToken`、`--uuid`、`--username`、`--userType msa|legacy`）→ `[launch].game-args`
-7. 启动子进程，透传 stdout/stderr，退出码透传
+1. Ensures vanilla game version and libraries are installed.
+2. Ensures mod loader (Fabric / NeoForge) is installed and patched.
+3. Merges version inheritance chain and evaluates Mojang OS/Arch platform rules.
+4. Extracts native dynamic libraries to cache with stamp protection.
+5. Resolves matching Java runtime (`javaVersion.majorVersion`).
+6. Assembles JVM arguments, memory (`[launch].memory`), classpath, and game arguments.
+7. Spawns Java process and transparently passes through stdout, stderr, and exit codes.
 
-示例：
+Examples:
 
 ```bash
 mcv run
 mcv run --offline --username Steve
-mcv run --account 小号
+mcv run --account AltAccount
 ```
 
 ---
 
 ## mcv update
 
-检查 / 执行升级。
+Check or perform updates for mods and modpacks.
 
 ```bash
-mcv update [--check] [--target <mc|loader|mod|modpack>] [--all]
+mcv update [--check] [--target <mod|modpack>] [--all]
 ```
 
-行为：
+Behavior:
 
-- 默认仅检查并报告：游戏版本、加载器、各 mod、整合包是否有新版本（Modrinth / meta / manifest 对照）
-- `--check`：只报告，不修改（默认行为）
-- 执行模式：`mcv update` 升级 mod（按声明范围重新解析，`mcv lock --update` 语义）；`mcv update --target mc` 升级游戏版本；整合包升级走 `mcv update --target modpack`（重新拉 index，比对版本号，下载增量 + 覆盖 overrides）
-- 升级前自动备份 `mcv.toml` / `mcv.lock`
-
-示例：
-
-```bash
-mcv update --check --json   # 脚本检查
-mcv update --target mod     # 升级全部 mod
-```
+- `--check`: Default check mode, reports available newer versions without modifying files.
+- `mcv update`: Upgrades declared mods to latest versions within declared ranges. Automatically backs up existing lockfile to `mcv.lock.bak`.
+- `mcv update --target modpack`: Checks and prompts update for Modrinth modpack.
 
 ---
 
 ## mcv login / mcv logout / mcv accounts
 
-微软账号管理。
+Microsoft Xbox Live Title authentication management.
 
 ```bash
 mcv login
-mcv logout <名称|--all>
+mcv logout <name|--all>
 mcv accounts [--json]
 ```
 
-`mcv login` 行为（device code 流程）：
+`mcv login` workflow (Device Code flow):
 
-1. 请求 `login.microsoftonline.com` device code → 输出浏览器地址 + 用户码
-2. 轮询令牌 → 依次交换 XBL token → XSTS token → Minecraft token
-3. 获取 profile（UUID + 用户名），存入 `~/.mcv/auth.json`（0600）
-4. 多账号追加存储；refresh token 过期自动续期（下次使用时）
+1. Requests device code from Microsoft OAuth endpoint.
+2. Prints verification URL and user code in terminal.
+3. Polls token -> exchanges for XBL token -> XSTS token -> Minecraft token.
+4. Fetches player profile (UUID + username) and saves into `~/.mcv/auth.json` (permissions `0600`).
+5. Supports multiple accounts and silent auto-refresh on token expiration.
 
 ---
 
 ## mcv java
 
-Java 运行时管理。
+Java runtime management.
 
 ```bash
-mcv java install <major版本>      # 如 25 / 21 / 17 / 8
+mcv java install <major_version>
 mcv java list [--json]
 ```
 
-- `install`：Adoptium API 下载运行时到 `~/.mcv/java/<major>/`，记录实际版本
-- `list`：列出 `~/.mcv/java/` 已装运行时 + 检测到的系统 Java（路径 + 版本），标记哪个会被自动匹配
+- `install`: Downloads Adoptium OpenJDK to `~/.mcv/java/<major>/jdk` with SHA-256 verification.
+- `list`: Lists managed JDK runtimes and auto-detected system Java installations.
 
 ---
 
 ## mcv list
 
-查询。
+Inspect cached versions and local instances.
 
 ```bash
-mcv list [--json]          # 缓存中的游戏版本 + 检测到的本地实例（含 mcv.toml 的目录）
-mcv list versions [--json] # 仅缓存版本
-mcv list instances [--json]# 仅实例（名称/游戏版本/加载器/mods 数）
+mcv list [--json]
+mcv list versions [--json]
+mcv list instances [--json]
 ```
 
 ---
 
 ## mcv verify
 
-完整性校验。
+Verify file integrity against `mcv.lock`.
 
 ```bash
 mcv verify [--fix]
 ```
 
-行为：
-
-- 校验实例全部文件（mods、资源包、光影）sha1 对照 lock；缓存中 libraries / assets 抽检
-- 输出损坏清单；`--fix` 重新下载修复
+- Checks SHA-1 hashes of all installed mods and assets.
+- `--fix`: Automatically re-downloads any corrupted or missing files.
 
 ---
 
 ## mcv doctor
 
-环境诊断。
+Diagnose environment health.
 
 ```bash
 mcv doctor [--json]
 ```
 
-检查项：
+Diagnostic checks:
 
-- Java：版本 JSON 要求 vs 可用运行时（缺失提示 `mcv java install`）
-- 令牌：`auth.json` 可读、格式、过期状态
-- 缓存：损坏文件（sha1 抽查）
-- **重复 Mod 检测**：`mods/` 中同名不同版本共存（如 `sodium-0.6.0.jar` + `sodium-0.5.0.jar`），列出重复对
-- 配置：`config.toml` 合法性、key 是否配置
-
-输出检查结果列表（通过/警告/错误），错误时退出码非 0。
+- Java compatibility against version manifest.
+- Account token validity and expiration.
+- Duplicate mod detection (different versions of same mod in `mods/`).
+- Global configuration and API key setup.
 
 ---
 
 ## mcv backup
 
-存档备份。
+Backup world saves into a zip archive.
 
 ```bash
-mcv backup [--output <路径>]
+mcv backup [--output <path>]
 ```
 
-行为：
+---
 
-- 打包实例 `saves/` 为 zip：`<名称>-<日期>.zip`（默认输出到实例外，如 `~/mcv-backups/`）
-- 输出备份文件路径
+## mcv export
+
+Export the current instance into a standard `.mrpack` (Modrinth format) archive for sharing and redistribution.
+
+```bash
+mcv export [--output <path>] [--include-saves]
+```
+
+Options:
+
+- `--output` / `-o <path>`: Destination path (defaults to `<instance-name>.mrpack`).
+- `--include-saves`: Pack `saves/` world files into the archive overrides.
+
+Behavior:
+
+- Generates a standard `modrinth.index.json` referencing all installed online mods with exact SHA-1 / SHA-512 hashes and downloads URLs.
+- Gathers configurations (`config/`), options (`options.txt`), and local mods into the `overrides/` folder.
+- Automatically excludes sensitive tokens, logs, `.git/`, and temporary files.
+- The exported `.mrpack` is 100% compliant with the Modrinth specification and can be imported directly into `mcv install`, Prism Launcher, HMCL, or the Modrinth App.
 
 ---
 
 ## mcv cache
 
-缓存管理。
+Global cache management.
 
 ```bash
-mcv cache dir        # 打印缓存路径（~/.mcv/cache/）
-mcv cache prune      # 清理：未被任何实例 lock 引用的 libraries / 版本
+mcv cache dir
+mcv cache prune [--dry-run]
 ```
+
+- `dir`: Print cache root directory.
+- `prune`: Clean up installer workspaces and temporary download artifacts while checking references across active instances. Supports `--dry-run` to preview freed disk space.
 
 ---
 
 ## mcv config
 
-全局配置。
+Manage global configuration (`~/.mcv/config.toml`).
 
 ```bash
 mcv config get <key>
@@ -322,18 +382,39 @@ mcv config set <key> <value>
 mcv config list [--json]
 ```
 
-配置项：
+Supported keys:
 
-| key | 说明 | 默认 |
+| Key | Description | Default |
 |---|---|---|
-| `curseforge-key` | CurseForge API key（整合包下载，官方 API 优先） | 空 |
-| `mirror` | 下载镜像：`official` / `bmclapi` | `official` |
-| `proxy` | 公共代理列表（CurseForge 无 key 时兜底，逗号分隔） | 内置默认 |
-| `concurrency` | 下载并发数 | 16 |
+| `curseforge-key` | CurseForge API key | `""` |
+| `mirror` | Download mirror: `official` or `bmclapi` | `official` |
+| `proxy` | Public proxy endpoints for CurseForge downloads | Built-in |
+| `proxy-url` | HTTP/HTTPS network proxy (unset = use `HTTPS_PROXY`/`ALL_PROXY`, else connect directly) | unset |
+---
 
-示例：
+## mcv server
+
+Manage dedicated headless Minecraft server and remote deployment.
 
 ```bash
-mcv config set curseforge-key abc123...
-mcv config set mirror bmclapi
+mcv server init [--mc <version>] [--loader <none|fabric|neoforge>] [--agree-eula] [--port <25565>]
+mcv server run [--memory <4G>] [--nogui] [--jvm-args <args>]
+mcv server deploy <target> [--remote-dir <path>] [-p <port>] [-i <key>] [--run]
+mcv server export [-o <path>]
+```
+
+Subcommands:
+
+- `init`: Downloads official vanilla `server.jar` from Mojang manifest (and Fabric server launcher if `--loader fabric`). Automatically filters out client-only mods. Generates `eula.txt` and default `server.properties`.
+- `run`: Spawns the dedicated server with specified memory allocation in headless mode. Automatically ensures client-only mods (like Sodium/Iris) are excluded from server `mods/`.
+- `deploy`: Seamlessly synchronizes `mcv.toml`, `mcv.lock`, and `config/` to a remote Linux server via SSH/SCP. No bulky jar files are uploaded (the remote server downloads server-compatible mods directly). Optionally launches server on the remote host with `--run`.
+- `export`: Exports a lightweight server deployment archive (`<name>-server.tar.gz`, typically only a few hundred KB) containing configurations, lockfile, and local mods for manual server deployment.
+
+Examples:
+
+```bash
+mcv server init --mc 1.21.1 --agree-eula --port 25565
+mcv server run --memory 4G
+mcv server export -o my-server-bundle.tar.gz
+mcv server deploy root@192.168.1.100:/opt/mc-server --run
 ```

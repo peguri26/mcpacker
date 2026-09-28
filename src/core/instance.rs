@@ -5,7 +5,7 @@ use std::path::Path;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
-/// 实例目录内的 mcv.toml
+/// Instance declaration file mcv.toml
 #[derive(Serialize, Deserialize, Clone)]
 pub struct Instance {
     pub instance: InstanceSection,
@@ -13,7 +13,7 @@ pub struct Instance {
     pub dependencies: BTreeMap<String, String>,
     #[serde(default)]
     pub launch: LaunchSection,
-    /// 整合包来源信息（mcv update --target modpack 用）
+    /// Modpack origin information (used by mcv update --target modpack)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub modpack: Option<ModpackSection>,
 }
@@ -63,23 +63,24 @@ pub fn instance_file(dir: &Path) -> std::path::PathBuf {
 }
 
 impl Instance {
-    /// 从实例目录读取 mcv.toml；不存在时报错并提示 init
+    /// Load mcv.toml from instance directory
     pub fn load(dir: &Path) -> Result<Self> {
         let path = instance_file(dir);
         if !path.exists() {
             bail!(
-                "未找到 {}（当前目录不是 mcv 实例，先运行 mcv init）",
+                "{} not found (current directory is not an mcv instance, run 'mcv init' first)",
                 path.display()
             );
         }
-        let text = fs::read_to_string(&path).context("读取 mcv.toml")?;
-        let inst: Instance = toml::from_str(&text).context("解析 mcv.toml")?;
+        let text = fs::read_to_string(&path).context("failed to read mcv.toml")?;
+        let inst: Instance = toml::from_str(&text).context("failed to parse mcv.toml")?;
         Ok(inst)
     }
 
     pub fn save(&self, dir: &Path) -> Result<()> {
         let text = toml::to_string_pretty(self)?;
-        fs::write(instance_file(dir), text).context("写入 mcv.toml")?;
+        fs::write(instance_file(dir), text).context("failed to write mcv.toml")?;
+        crate::core::registry::track_instance(dir);
         Ok(())
     }
 

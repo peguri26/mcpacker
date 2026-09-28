@@ -5,7 +5,7 @@ use crate::core::instance::Instance;
 use crate::core::lock::Lock;
 use crate::net::download::{Downloader, Job};
 
-/// 完整性校验：lock 内全部 mod 文件 sha1 对照；--fix 重新下载损坏文件
+/// Verify file integrity against mcv.lock
 pub async fn run(fix: bool) -> Result<()> {
     let dir = std::env::current_dir()?;
     let _ = Instance::load(&dir)?;
@@ -25,10 +25,13 @@ pub async fn run(fix: bool) -> Result<()> {
         }
     }
     if bad.is_empty() {
-        println!("全部 {} 个文件完好", lock.mods.len());
+        crate::util::info(format!(
+            "all {} files are intact and verified",
+            lock.mods.len()
+        ));
         return Ok(());
     }
-    println!("{} 个文件损坏/缺失:", bad.len());
+    crate::util::warn(format!("{} files corrupted or missing:", bad.len()));
     for m in &bad {
         println!("  {}", m.filename);
     }
@@ -42,8 +45,9 @@ pub async fn run(fix: bool) -> Result<()> {
                 sha1: Some(m.sha1.clone()),
             })
             .collect();
-        println!("修复 {} 个文件...", jobs.len());
+        crate::util::info(format!("repairing {} files...", jobs.len()));
         dl.download_many(jobs).await?;
+        crate::util::info("repair complete.");
     }
     Ok(())
 }

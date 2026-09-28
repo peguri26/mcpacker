@@ -1,5 +1,6 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use futures::stream::{self, StreamExt};
@@ -9,6 +10,9 @@ use crate::util;
 
 use super::provider::{DownloadProvider, provider_for};
 
+/// Retry budget per file: a stalled or truncated transfer is retried before giving up
+const MAX_ATTEMPTS: usize = 3;
+
 pub struct Downloader {
     pub client: reqwest::Client,
     pub provider: Arc<dyn DownloadProvider>,
@@ -16,6 +20,11 @@ pub struct Downloader {
 }
 
 /// 代理解析：config.proxy-url > HTTPS_PROXY/ALL_PROXY 环境变量 > 默认 127.0.0.1:7890
+/// Resolve proxy: config.proxy-url > HTTPS_PROXY/ALL_PROXY environment variables.
+///
+/// There is deliberately no hardcoded fallback: a remote headless server has no
+/// local proxy listening, and defaulting to one turns every request into a
+/// confusing "tunnel error: connection refused" instead of a direct connection.
 fn resolve_proxy(cfg: &Config) -> Option<String> {
     if !cfg.proxy_url.is_empty() {
         return Some(cfg.proxy_url.clone());
@@ -27,9 +36,10 @@ fn resolve_proxy(cfg: &Config) -> Option<String> {
             return Some(v);
         }
     }
-    Some("http://127.0.0.1:7890".to_string())
+    None
 }
 
+#[derive(Clone)]
 pub struct Job {
     pub url: String,
     pub dest: PathBuf,
@@ -38,14 +48,19 @@ pub struct Job {
 
 impl Downloader {
     pub fn new(cfg: &Config) -> Self {
-        let mut builder =
-            reqwest::Client::builder().user_agent(format!("mcv/{}", env!("CARGO_PKG_VERSION")));
+        let mut builder = reqwest::Client::builder()
+            .user_agent(format!("mcv/{}", env!("CARGO_PKG_VERSION")))
+            // A stalled transfer must fail and be retried instead of hanging forever.
+            // `read_timeout` resets on every successful read, so it only trips when a
+            // connection goes silent — slow-but-progressing downloads are unaffected.
+            .connect_timeout(Duration::from_secs(20))
+            .read_timeout(Duration::from_secs(60));
         if let Some(proxy) = resolve_proxy(cfg)
             && let Ok(p) = reqwest::Proxy::all(&proxy)
         {
             builder = builder.proxy(p);
         }
-        let client = builder.build().expect("构建 HTTP 客户端");
+        let client = builder.build().expect("failed to build HTTP client");
         Downloader {
             client,
             provider: Arc::from(provider_for(cfg)),
@@ -79,16 +94,23 @@ impl Downloader {
         if let Some(parent) = dest.parent() {
             tokio::fs::create_dir_all(parent).await?;
         }
-        let tmp = dest.with_extension("tmp");
+        let tmp = dest.with_extension(format!("tmp.{}", util::uuid_v4()));
         let mut last_err: Option<anyhow::Error> = None;
-        for _ in 0..2 {
+        for attempt in 0..MAX_ATTEMPTS {
+            if attempt > 0 {
+                // brief backoff so a flaky mirror does not burn every attempt at once
+                tokio::time::sleep(Duration::from_millis(500 * attempt as u64)).await;
+            }
             match self.fetch(url, expected_sha1).await {
                 Ok(bytes) => {
                     tokio::fs::write(&tmp, &bytes).await?;
                     tokio::fs::rename(&tmp, dest).await?;
                     return Ok(());
                 }
-                Err(e) => last_err = Some(e),
+                Err(e) => {
+                    let _ = tokio::fs::remove_file(&tmp).await;
+                    last_err = Some(e);
+                }
             }
         }
         Err(last_err.expect("循环至少执行一次"))
@@ -119,7 +141,11 @@ impl Downloader {
             }
         }
         if !errors.is_empty() {
-            bail!("{} 个文件下载失败:\n{}", errors.len(), errors.join("\n"));
+            bail!(
+                "{} files failed to download:\n{}",
+                errors.len(),
+                errors.join("\n")
+            );
         }
         Ok(done)
     }
@@ -148,15 +174,18 @@ impl Downloader {
             .get(url)
             .send()
             .await
-            .with_context(|| format!("请求失败: {url}"))?;
+            .with_context(|| format!("request failed: {url}"))?;
         if !resp.status().is_success() {
             bail!("HTTP {}: {url}", resp.status());
         }
-        let bytes = resp.bytes().await.context("读取响应")?;
+        let bytes = resp
+            .bytes()
+            .await
+            .context("failed to read response bytes")?;
         if let Some(sha) = expected_sha1 {
             let got = util::sha1_hex(&bytes);
             if got != sha {
-                bail!("sha1 校验失败: {url}（期望 {sha}，实际 {got}）");
+                bail!("sha1 checksum mismatch for {url} (expected {sha}, got {got})");
             }
         }
         Ok(bytes.to_vec())

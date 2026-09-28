@@ -101,7 +101,7 @@ pub fn save_auth(auth: &Auth) -> Result<()> {
         std::fs::create_dir_all(dir)?;
     }
     let text = serde_json::to_string_pretty(auth)?;
-    std::fs::write(&path, text).context("写入 auth.json")?;
+    std::fs::write(&path, text).context("failed to write auth.json")?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -110,13 +110,13 @@ pub fn save_auth(auth: &Auth) -> Result<()> {
     Ok(())
 }
 
-/// 选取账号：指定名 → active → 最近使用的；不存在则报错
+/// Pick account: specified name -> active -> most recently used
 pub fn pick_account<'a>(auth: &'a Auth, name: Option<&str>) -> Result<&'a Account> {
     if let Some(n) = name {
         return auth
             .accounts
             .get(n)
-            .with_context(|| format!("账号 {n} 不存在（mcv accounts 查看）"));
+            .with_context(|| format!("account '{n}' not found (run 'mcv accounts' to view)"));
     }
     if let Some(active) = &auth.active
         && let Some(acc) = auth.accounts.get(active)
@@ -127,17 +127,17 @@ pub fn pick_account<'a>(auth: &'a Auth, name: Option<&str>) -> Result<&'a Accoun
         .accounts
         .values()
         .max_by_key(|a| a.last_used)
-        .context("未登录任何账号，先运行 mcv login 或使用 --offline")?;
+        .context("no account logged in. Run 'mcv login' first or use '--offline'")?;
     Ok(newest)
 }
 
-// ---------- 登录流程 ----------
+// ---------- Login Flow ----------
 
 pub async fn login() -> Result<String> {
     let cfg = Config::load()?;
     let dl = Downloader::new(&cfg);
 
-    // 1. device code（Title 认证：login.live.com + response_type=device_code）
+    // 1. device code (Title auth: login.live.com + response_type=device_code)
     let resp: DeviceCodeResp = dl
         .client
         .post(DEVICE_CODE_URL)
@@ -148,27 +148,29 @@ pub async fn login() -> Result<String> {
         ])
         .send()
         .await
-        .context("请求设备码失败")?
+        .context("failed to request device code")?
         .error_for_status()?
         .json()
         .await?;
     if let Some(msg) = &resp.message {
-        println!("{msg}");
+        crate::util::info(msg);
     }
-    println!("浏览器打开: {}", resp.verification_uri);
-    println!("输入代码: {}", resp.user_code);
+    crate::util::info(format!("open browser: {}", resp.verification_uri));
+    crate::util::info(format!("enter code: {}", resp.user_code));
 
-    // 2. 轮询微软令牌
+    // 2. Poll Microsoft token
     let token = poll_token(&dl, &resp).await?;
-    let refresh_token = token.refresh_token.context("微软未返回 refresh_token")?;
+    let refresh_token = token
+        .refresh_token
+        .context("Microsoft did not return refresh_token")?;
 
-    // 3. XBL → XSTS → Minecraft token → profile
+    // 3. XBL -> XSTS -> Minecraft token -> profile
     let (xbl_token, _uhs1) = xbl_authenticate(&dl, &token.access_token).await?;
     let (xsts_token, uhs) = xsts_authorize(&dl, &xbl_token).await?;
     let mc = mc_login(&dl, &uhs, &xsts_token).await?;
     let profile = mc_profile(&dl, &mc.access_token).await?;
 
-    // 4. 存储（同名覆盖）
+    // 4. Save
     let mut auth = load_auth();
     let name = profile.name.clone();
     auth.accounts.insert(
@@ -213,11 +215,11 @@ async fn poll_token(dl: &Downloader, device: &DeviceCodeResp) -> Result<TokenRes
         }
         if text.contains("authorization_pending") {
             if SystemTime::now() > deadline {
-                bail!("授权超时，请重试");
+                bail!("authorization timed out, please try again");
             }
             continue;
         }
-        bail!("获取令牌失败: {text}");
+        bail!("failed to acquire token: {text}");
     }
 }
 
@@ -226,7 +228,6 @@ async fn xbl_authenticate(dl: &Downloader, ms_token: &str) -> Result<(String, St
         "Properties": {
             "AuthMethod": "RPS",
             "SiteName": "user.auth.xboxlive.com",
-            // Title 认证：Title ID 的 RpsTicket 用 t= 前缀（区别于 Azure AD 的 d=）
             "RpsTicket": format!("t={ms_token}"),
         },
         "RelyingParty": "http://auth.xboxlive.com",
@@ -246,7 +247,7 @@ async fn xbl_authenticate(dl: &Downloader, ms_token: &str) -> Result<(String, St
         .display_claims
         .xui
         .first()
-        .context("XBL 响应缺少 uhs")?
+        .context("XBL response missing uhs claim")?
         .uhs
         .clone();
     Ok((resp.token, uhs))
@@ -271,18 +272,17 @@ async fn xsts_authorize(dl: &Downloader, xbl_token: &str) -> Result<(String, Str
     let status = resp.status();
     let text = resp.text().await?;
     if !status.is_success() {
-        // XErr 2148916233 = 未成年人账号需要家长许可
         if text.contains("2148916233") {
-            bail!("该账号为未成年人账号（需要家长许可），无法登录");
+            bail!("account is under age (requires parental consent) and cannot log in");
         }
-        bail!("XSTS 授权失败: {text}");
+        bail!("XSTS authorization failed: {text}");
     }
     let resp: XblResp = serde_json::from_str(&text)?;
     let uhs = resp
         .display_claims
         .xui
         .first()
-        .context("XSTS 响应缺少 uhs")?
+        .context("XSTS response missing uhs claim")?
         .uhs
         .clone();
     Ok((resp.token, uhs))
@@ -299,7 +299,7 @@ async fn mc_login(dl: &Downloader, uhs: &str, xsts_token: &str) -> Result<McToke
         .send()
         .await?
         .error_for_status()
-        .context("Minecraft 登录失败（账号可能没有 Minecraft 正版）")?
+        .context("Minecraft authentication failed (account might not own Minecraft Java Edition)")?
         .json()
         .await?;
     Ok(resp)
@@ -315,17 +315,17 @@ async fn mc_profile(dl: &Downloader, mc_token: &str) -> Result<ProfileResp> {
     let status = resp.status();
     let text = resp.text().await?;
     if status == 404 {
-        bail!("该账号没有 Minecraft Java 版（profile 不存在）");
+        bail!("this account does not own Minecraft Java Edition (profile not found)");
     }
     if !status.is_success() {
-        bail!("获取 profile 失败: {text}");
+        bail!("failed to fetch profile: {text}");
     }
     Ok(serde_json::from_str(&text)?)
 }
 
-// ---------- 刷新 ----------
+// ---------- Refresh ----------
 
-/// 用 refresh_token 刷新并重新走完整认证链；返回更新后的 Account
+/// Refresh access token using refresh_token
 pub async fn refresh(acc: &Account) -> Result<Account> {
     let cfg = Config::load()?;
     let dl = Downloader::new(&cfg);
@@ -363,14 +363,17 @@ pub async fn refresh(acc: &Account) -> Result<Account> {
     })
 }
 
-/// 取有效账号：过期则自动刷新并持久化
+/// Retrieve valid account, automatically refreshing token if expired
 pub async fn valid_account(auth: &mut Auth, name: Option<&str>) -> Result<Account> {
     let acc = pick_account(auth, name)?.clone();
     let expired = acc.expires_at > 0 && acc.expires_at <= now_secs();
     if !expired {
         return Ok(acc);
     }
-    println!("账号 {} 令牌已过期，刷新中...", acc.username);
+    crate::util::info(format!(
+        "account token for '{}' expired, refreshing...",
+        acc.username
+    ));
     let new = refresh(&acc).await?;
     let uname = new.username.clone();
     auth.accounts.insert(uname.clone(), new);
