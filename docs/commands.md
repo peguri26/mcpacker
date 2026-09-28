@@ -382,11 +382,12 @@ Global cache management.
 
 ```bash
 mcv cache dir
-mcv cache prune [--dry-run]
+mcv cache prune [--dry-run] [--older-than <days>]
 ```
 
 - `dir`: Print cache root directory.
-- `prune`: Clean up installer workspaces and temporary download artifacts while checking references across active instances. Supports `--dry-run` to preview freed disk space.
+- `prune`: Removes installer workspaces and leftover temp files, plus any version or library that no registered instance references and that is older than `--older-than` days (default `7`). Asset objects are never pruned, and when no instance is registered the reference set is unknown, so versions and libraries are left untouched.
+- `--dry-run`: Preview what would be removed and how much space it would free.
 
 ---
 

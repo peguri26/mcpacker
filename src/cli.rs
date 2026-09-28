@@ -201,6 +201,9 @@ pub enum CacheCommand {
         /// Preview what would be cleaned without deleting files
         #[arg(long)]
         dry_run: bool,
+        /// Only remove unreferenced versions and libraries older than this many days
+        #[arg(long, default_value_t = 7)]
+        older_than: u64,
     },
 }
 

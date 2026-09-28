@@ -94,7 +94,10 @@ pub async fn run(cli: Cli) -> Result<()> {
         },
         Command::Cache { command } => match command {
             CacheCommand::Dir => system::cache::dir().await,
-            CacheCommand::Prune { dry_run } => system::cache::prune(dry_run).await,
+            CacheCommand::Prune {
+                dry_run,
+                older_than,
+            } => system::cache::prune(dry_run, older_than).await,
         },
         Command::Config { command } => match command {
             ConfigCommand::Get { key } => system::config::get(&key).await,
