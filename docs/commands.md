@@ -71,7 +71,7 @@ mcv install ./origins-modpack.mrpack
 Search mods on Modrinth interactively with fzf-style two-pane TUI and install directly.
 
 ```bash
-mcv search [query] [--limit <n>] [--loader <loader>] [--mc <version>] [--plain]
+mcv search [query] [--limit <n>] [--loader <loader>] [--mc <version>] [--plain] [--json]
 ```
 
 Options:
@@ -81,11 +81,22 @@ Options:
 - `--loader`: Override loader filter (defaults to current instance `loader`).
 - `--mc`: Override Minecraft version filter (defaults to current instance `minecraft`).
 - `--plain`: Output results as plain text list instead of launching TUI.
+- `--json`: Print raw search results as JSON.
+
+The TUI shows the result list on the left, the highlighted mod's details on the top right, and a
+live dependency tree on the bottom right. The tree follows the highlighted mod; once mods are
+marked with `[Space]` it becomes the install plan for the whole selection, listing every
+dependency that would be pulled in and flagging the ones already installed (`✓ installed`),
+already picked (`✚ also selected`), optional (`○ optional`) or incompatible (`✗`). Dependencies
+are fetched in the background, so the tree fills in without blocking input.
 
 Interactive TUI Controls:
 
 - `[↑ / ↓ / j / k]`: Navigate results list.
-- `[Enter]`: Install selected mod into current instance (in list mode) / Submit search query (in input mode).
+- `[Space]`: Mark/unmark the highlighted mod for installation. The footer counts the selection
+  and the right pane previews everything that will be installed.
+- `[Enter]`: Install every marked mod (or just the highlighted one when nothing is marked) into
+  the current instance / Submit search query (in input mode).
 - `[/]`: Focus search bar to type a new query.
 - `[Tab]`: Switch focus between search bar and results list.
 - `[Esc / q]`: Exit.
@@ -96,6 +107,7 @@ Examples:
 mcv search
 mcv search sodium
 mcv search shaders --plain
+mcv search "" --loader fabric --mc 1.21.1
 ```
 
 ---

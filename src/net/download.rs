@@ -13,6 +13,7 @@ use super::provider::{DownloadProvider, provider_for};
 /// Retry budget per file: a stalled or truncated transfer is retried before giving up
 const MAX_ATTEMPTS: usize = 3;
 
+#[derive(Clone)]
 pub struct Downloader {
     pub client: reqwest::Client,
     pub provider: Arc<dyn DownloadProvider>,

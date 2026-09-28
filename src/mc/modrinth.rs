@@ -39,6 +39,8 @@ struct SearchResponse {
 pub struct Project {
     pub id: String,
     pub slug: String,
+    #[serde(default)]
+    pub title: String,
     #[serde(rename = "project_type")]
     pub project_type: String,
     #[serde(default)]
@@ -426,6 +428,43 @@ pub async fn search_mods(
     let text = dl.get_text(&url).await?;
     let resp: SearchResponse = serde_json::from_str(&text).context("解析搜索响应失败")?;
     Ok(resp.hits)
+}
+
+/// Dependencies declared by a project's latest version matching the given loader and game
+/// version — the same set `add` would install, including each entry's required/optional type.
+///
+/// The `/project/{id}/dependencies` endpoint returns related projects without dependency
+/// types, so the version endpoint is the authoritative source for previewing an install.
+pub async fn latest_version_dependencies(
+    dl: &Downloader,
+    project: &str,
+    loader: &str,
+    mc_version: &str,
+) -> Result<Vec<Dependency>> {
+    let proj = get_project(dl, project).await?;
+    let versions = get_versions(dl, &proj.id, loader, mc_version, &proj.project_type).await?;
+    let v = pick_version(&versions, loader, mc_version, "*", &proj.project_type)?;
+    Ok(v.dependencies.clone())
+}
+
+/// Bulk project lookup, chunked to the API's practical limit of 50 ids per request.
+pub async fn projects_by_ids(dl: &Downloader, ids: &[String]) -> Result<Vec<Project>> {
+    let mut out = Vec::new();
+    let unique: Vec<String> = {
+        let mut v: Vec<String> = ids.iter().filter(|i| !i.is_empty()).cloned().collect();
+        v.sort();
+        v.dedup();
+        v
+    };
+    for chunk in unique.chunks(50) {
+        let list = serde_json::to_string(chunk)?;
+        let url = format!("{API_BASE}/projects?ids={}", urlencode(&list));
+        let text = dl.get_text(&url).await?;
+        let projects: Vec<Project> =
+            serde_json::from_str(&text).context("failed to parse project lookup")?;
+        out.extend(projects);
+    }
+    Ok(out)
 }
 
 /// Modrinth project_type → 实例内目录

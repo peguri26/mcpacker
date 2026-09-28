@@ -89,7 +89,7 @@ Shared across all instances:
 
 - **Modrinth integration**: Direct query with loader and MC version filtering.
 - **Recursive dependency tree**: Resolves required dependencies using topological deduplication.
-- **Interactive Search (`mcv search`)**: Two-pane fzf-style terminal browser for discovering, inspecting, and installing mods with one keystroke.
+- **Interactive Search (`mcv search`)**: fzf-style terminal browser with a result list, a details pane, and a live dependency tree. Mods are marked with `[Space]` and installed in one batch on `[Enter]`, with the tree turning into the install plan for the whole selection (each dependency flagged as installed, already picked, optional, or incompatible).
 
 ### 4.4 Modpack Engine
 
