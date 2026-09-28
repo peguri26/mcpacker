@@ -41,8 +41,17 @@ pub async fn run(check: bool, target: Option<&str>) -> Result<()> {
         if !m.declared {
             continue;
         }
+        // Respect the range the mod is declared with: otherwise `--check` advertises a
+        // release the update itself would refuse to install.
+        let range = inst
+            .dependencies
+            .get(&m.slug)
+            .map(String::as_str)
+            .unwrap_or("*");
         let latest =
-            match crate::mc::modrinth::latest_matching(&dl, &m.slug, &loader, &mc_version).await {
+            match crate::mc::modrinth::latest_matching(&dl, &m.slug, &loader, &mc_version, range)
+                .await
+            {
                 Ok(v) => v,
                 Err(_) => continue,
             };

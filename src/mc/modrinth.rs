@@ -384,16 +384,27 @@ pub fn range_matches(version_number: &str, range: &str) -> bool {
     false
 }
 
-/// 项目最新匹配版本（检查更新用），返回 version_id
+/// Newest version matching a declared range, within the loader/game-version filter.
+///
+/// The range has to be honored: `mcv update --check` used to ask for the newest release
+/// overall, so a mod pinned to `0.5` was reported as outdated forever while `mcv update`
+/// (which does respect the range) kept saying everything was up to date.
 pub async fn latest_matching(
     dl: &Downloader,
     slug: &str,
     loader: &str,
     mc_version: &str,
+    version_range: &str,
 ) -> Result<String> {
     let project = get_project(dl, slug).await?;
     let versions = get_versions(dl, &project.id, loader, mc_version, &project.project_type).await?;
-    let v = pick_version(&versions, loader, mc_version, "*", &project.project_type)?;
+    let v = pick_version(
+        &versions,
+        loader,
+        mc_version,
+        version_range,
+        &project.project_type,
+    )?;
     Ok(v.id.clone())
 }
 

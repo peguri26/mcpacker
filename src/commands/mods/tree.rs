@@ -36,6 +36,8 @@ pub async fn run(invert: bool, depth: Option<usize>, no_dedupe: bool, json: bool
     println!("{root_label}");
 
     let mut printed_nodes = HashSet::new();
+    // Slugs on the path currently being printed, for cycle detection
+    let mut path: HashSet<String> = HashSet::new();
 
     if invert {
         // Inverse tree: child -> parents (who depends on what)
@@ -62,7 +64,16 @@ pub async fn run(invert: bool, depth: Option<usize>, no_dedupe: bool, json: bool
         };
         for (i, root_slug) in roots.iter().enumerate() {
             let is_last = i + 1 == total_roots;
-            print_tree_node(root_slug, "", is_last, &mut printed_nodes, 1, &ctx);
+            path.clear();
+            print_tree_node(
+                root_slug,
+                "",
+                is_last,
+                &mut printed_nodes,
+                &mut path,
+                1,
+                &ctx,
+            );
         }
     } else {
         // Forward tree: declared dependencies -> their transitive dependencies
@@ -92,7 +103,16 @@ pub async fn run(invert: bool, depth: Option<usize>, no_dedupe: bool, json: bool
         };
         for (i, root_slug) in roots.iter().enumerate() {
             let is_last = i + 1 == total_roots;
-            print_tree_node(root_slug, "", is_last, &mut printed_nodes, 1, &ctx);
+            path.clear();
+            print_tree_node(
+                root_slug,
+                "",
+                is_last,
+                &mut printed_nodes,
+                &mut path,
+                1,
+                &ctx,
+            );
         }
     }
 
@@ -106,24 +126,33 @@ struct PrintContext<'a> {
     no_dedupe: bool,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn print_tree_node(
     slug: &str,
     prefix: &str,
     is_last: bool,
     visited: &mut HashSet<String>,
+    ancestors: &mut HashSet<String>,
     current_depth: usize,
     ctx: &PrintContext,
 ) {
     let branch = if is_last { "└── " } else { "├── " };
     let node_desc = format_node_label(slug, ctx.mods.get(slug));
 
-    let is_repeat = visited.contains(slug);
-    if is_repeat && !ctx.no_dedupe {
-        println!("{prefix}{branch}{node_desc} (*)");
+    // A slug already on this path is a cycle: stop here whatever the dedupe setting, or the
+    // recursion never terminates (a two-mod cycle used to write ~140 MB and then overflow the
+    // stack). `--no-dedupe` only reprints mods seen elsewhere in the tree.
+    if ancestors.contains(slug) {
+        println!("{prefix}{branch}{node_desc} (cycle)");
         return;
     }
-
-    visited.insert(slug.to_string());
+    if !ctx.no_dedupe {
+        if visited.contains(slug) {
+            println!("{prefix}{branch}{node_desc} (*)");
+            return;
+        }
+        visited.insert(slug.to_string());
+    }
     println!("{prefix}{branch}{node_desc}");
 
     if let Some(max) = ctx.max_depth
@@ -132,6 +161,7 @@ fn print_tree_node(
         return;
     }
 
+    ancestors.insert(slug.to_string());
     if let Some(children) = ctx.adj.get(slug) {
         let child_prefix = format!("{}{}", prefix, if is_last { "    " } else { "│   " });
         let total_children = children.len();
@@ -142,11 +172,13 @@ fn print_tree_node(
                 &child_prefix,
                 child_is_last,
                 visited,
+                ancestors,
                 current_depth + 1,
                 ctx,
             );
         }
     }
+    ancestors.remove(slug);
 }
 
 fn format_node_label(slug: &str, m: Option<&LockedMod>) -> String {

@@ -60,9 +60,12 @@ pub async fn run(offline: bool, account: Option<&str>, username: Option<&str>) -
 
     // 3. Account
     let auth_info = if offline {
+        let name = username.unwrap_or("Steve").to_string();
         AuthInfo {
-            username: username.unwrap_or("Steve").to_string(),
-            uuid: util::uuid_v4().replace('-', ""),
+            // Same name, same UUID every launch, as vanilla's offline accounts do — a fresh
+            // random one would make every start a brand-new player in the world.
+            uuid: util::offline_uuid(&name),
+            username: name,
             access_token: "0".to_string(),
             user_type: "legacy".to_string(),
         }

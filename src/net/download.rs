@@ -56,10 +56,15 @@ impl Downloader {
             // connection goes silent — slow-but-progressing downloads are unaffected.
             .connect_timeout(Duration::from_secs(20))
             .read_timeout(Duration::from_secs(60));
-        if let Some(proxy) = resolve_proxy(cfg)
-            && let Ok(p) = reqwest::Proxy::all(&proxy)
-        {
-            builder = builder.proxy(p);
+        if let Some(proxy) = resolve_proxy(cfg) {
+            match reqwest::Proxy::all(&proxy) {
+                Ok(p) => builder = builder.proxy(p),
+                // An unusable proxy-url used to be dropped in silence, leaving the user with a
+                // censored network and no hint why nothing downloads.
+                Err(e) => crate::util::warn(format!(
+                    "ignoring unusable proxy '{proxy}' ({e}); downloading directly"
+                )),
+            }
         }
         let client = builder.build().expect("failed to build HTTP client");
         Downloader {

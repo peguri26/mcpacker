@@ -17,6 +17,39 @@ pub enum SideFilter {
     ServerOnly,
 }
 
+/// Do two lock entries describe the same project?
+///
+/// Matching on the slug alone is not enough: a modpack install records `slug = project_id`
+/// (`AANobbMI`), so `mcv add sodium` used to add a second entry for the same mod — two jars in
+/// `mods/` and two entries fighting over one destination path.
+fn same_project(a: &crate::core::lock::LockedMod, b: &crate::core::lock::LockedMod) -> bool {
+    if !a.slug.is_empty() && a.slug == b.slug {
+        return true;
+    }
+    !a.project_id.is_empty() && a.project_id == b.project_id
+}
+
+/// Collapse entries that resolve to the same destination file, keeping the declared one.
+///
+/// Two lock entries pointing at one path make `sync`/`verify` oscillate between their hashes.
+fn dedupe_destinations(lock: &mut Lock) {
+    let mut keep: Vec<crate::core::lock::LockedMod> = Vec::new();
+    for m in lock.mods.drain(..) {
+        match keep
+            .iter_mut()
+            .find(|k| k.path == m.path && k.filename == m.filename)
+        {
+            Some(existing) => {
+                if m.declared && !existing.declared {
+                    *existing = m;
+                }
+            }
+            None => keep.push(m),
+        }
+    }
+    lock.mods = keep;
+}
+
 /// Whether a lock entry's file is present and matches its recorded hash.
 ///
 /// An entry without a hash (a local file, or a pack index that omitted `sha1`) can only be
@@ -240,11 +273,12 @@ impl ModSync {
                 m.dependencies.retain(|d| !dropped.contains(d));
             }
         }
-        let target_lock = Lock {
+        let mut target_lock = Lock {
             version: lock.version,
             minecraft: lock.minecraft.clone(),
             mods: remaining_mods,
         };
+        dedupe_destinations(&mut target_lock);
 
         Ok(SyncPlan {
             to_download: Vec::new(),
@@ -346,8 +380,8 @@ impl ModSync {
             m.declared =
                 inst.dependencies.contains_key(&m.slug) || m.slug == resolved.declared.slug;
 
-            // Check if superseded version exists in lock
-            if let Some(existing) = target_lock.mods.iter_mut().find(|e| e.slug == m.slug) {
+            // Check if superseded version exists in lock (by slug or by project id)
+            if let Some(existing) = target_lock.mods.iter_mut().find(|e| same_project(e, &m)) {
                 if existing.filename != m.filename {
                     let old_file = dir.join(&existing.path).join(&existing.filename);
                     if old_file.exists() {
@@ -375,6 +409,7 @@ impl ModSync {
             }
         }
 
+        dedupe_destinations(&mut target_lock);
         Ok(SyncPlan {
             to_download,
             unrepairable: Vec::new(),
@@ -439,7 +474,7 @@ impl ModSync {
             for mut m in all {
                 m.declared = inst.dependencies.contains_key(&m.slug);
 
-                if let Some(existing) = target_lock.mods.iter_mut().find(|e| e.slug == m.slug) {
+                if let Some(existing) = target_lock.mods.iter_mut().find(|e| same_project(e, &m)) {
                     if existing.version_id != m.version_id {
                         updated_mods += 1;
                         if existing.filename != m.filename {
@@ -469,6 +504,7 @@ impl ModSync {
             }
         }
 
+        dedupe_destinations(&mut target_lock);
         Ok(SyncPlan {
             to_download,
             unrepairable: Vec::new(),
@@ -570,6 +606,57 @@ mod tests {
             launch: Default::default(),
             modpack: None,
         }
+    }
+
+    #[test]
+    fn plan_add_matches_a_pack_entry_by_project_id() {
+        // Modpack-shaped entry: slug is the project id
+        let mut pack_entry = test_mod("AANobbMI", "sodium-fabric-x.jar", "old", &[], "client");
+        pack_entry.project_id = "AANobbMI".to_string();
+        let mut canonical = test_mod("sodium", "sodium-fabric-x.jar", "new", &[], "client");
+        canonical.project_id = "AANobbMI".to_string();
+
+        assert!(
+            same_project(&pack_entry, &canonical),
+            "same project id under different slugs must be recognised"
+        );
+
+        let mut target = Lock::new("1.21.1", "dummy");
+        target.mods.push(pack_entry);
+        if let Some(existing) = target.mods.iter_mut().find(|e| same_project(e, &canonical)) {
+            *existing = canonical.clone();
+        } else {
+            target.mods.push(canonical.clone());
+        }
+        dedupe_destinations(&mut target);
+
+        assert_eq!(
+            target.mods.len(),
+            1,
+            "one entry per project: {:?}",
+            target
+                .mods
+                .iter()
+                .map(|m| m.slug.clone())
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(target.mods[0].sha1, "new");
+    }
+
+    #[test]
+    fn dedupe_destinations_keeps_the_declared_entry() {
+        let mut lock = Lock::new("1.21.1", "dummy");
+        let mut first = test_mod("AANobbMI", "sodium.jar", "hash-a", &[], "client");
+        first.project_id = "AANobbMI".to_string();
+        let mut second = test_mod("sodium", "sodium.jar", "hash-b", &[], "client");
+        second.project_id = "AANobbMI".to_string();
+        second.declared = true;
+        lock.mods.push(first);
+        lock.mods.push(second);
+
+        dedupe_destinations(&mut lock);
+        assert_eq!(lock.mods.len(), 1, "one destination path, one entry");
+        assert!(lock.mods[0].declared, "the declared entry wins");
     }
 
     #[test]

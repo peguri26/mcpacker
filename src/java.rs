@@ -146,12 +146,13 @@ pub async fn install(major: &str) -> Result<()> {
     // (Alpine) the binary exists but cannot execute. Without this check the failure
     // only surfaces later as a bare "No such file or directory (os error 2)".
     if !jvm_runs(&java) {
-        util::warn(format!(
-            "the installed runtime at {} cannot execute on this system",
+        // Report failure rather than success: the files are on disk, but a runtime that
+        // cannot execute is not an installed Java, and `resolve_java` will skip it.
+        bail!(
+            "installed Java {major_num} at {} cannot execute on this system.\n  \
+             Adoptium builds link against glibc; on musl-based distros (e.g. Alpine) install a \
+             musl JDK instead (apk add openjdk21) or use a glibc-based distribution.",
             java.display()
-        ));
-        util::warn(
-            "Adoptium builds link against glibc; on musl-based distros (e.g. Alpine) install a musl JDK instead (apk add openjdk21) or use a glibc-based distribution",
         );
     }
 
@@ -191,7 +192,10 @@ fn extract_zip(archive: &Path, dest: &Path) -> Result<()> {
 pub fn resolve_java(major: i32) -> Result<PathBuf> {
     let managed = installed_root(major);
     let managed_bin = java_bin(&managed);
-    if managed_bin.exists() {
+    // Only accept a managed runtime that actually executes here: on a musl distro the
+    // glibc-linked Adoptium build exists on disk but cannot run, and preferring it over a
+    // working system JVM turned every launch into "No such file or directory (os error 2)".
+    if managed_bin.exists() && jvm_runs(&managed_bin) {
         return Ok(managed_bin);
     }
     if let Some((path, detected)) = detect_system_java() {
