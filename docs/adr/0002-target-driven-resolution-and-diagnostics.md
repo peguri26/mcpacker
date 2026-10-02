@@ -82,17 +82,19 @@ output as a plan plus a diagnostic report, mirroring the `SyncPlan` split from A
 8. **A project key names its registry, and a route declares what it can answer.** A key from the
    default registry stays bare (`sodium`, `AANobbMI`) and a key from any other carries its prefix
    (`cf:238222`), so every existing lock keeps its meaning and only the non-default case is marked.
-   What can be answered is a property of the *route*, not of the registry: CurseForge's own API can
-   turn a file fingerprint into a project but needs a key, while the community mirror serves
-   projects, files, hashes and dependency edges with no key and has no fingerprint endpoint at all.
-   Nothing assumes more than its route advertises — a lookup that cannot happen is reported as
-   `Unknown` rather than guessed — and `mcv doctor` prints which routes this install can use. Keys
-   are never extracted, borrowed or bundled: a route that needs one is simply not used until the
-   user supplies their own. The identity layer follows the same rule: where a route supports
-   `hash_lookup`, a file's hash names the project it belongs to, which is how a jar downloaded by
-   hand stops being an opaque file. CurseForge is read through the community mirror when no key is
-   configured, which is a courtesy rather than a right: requests carry mcv's own user agent, and
-   artifact downloads stay pointed at the official CDN so author revenue is not rerouted.
+   What can be answered is a property of the *route*: CurseForge's own API needs a key, and the
+   community mirror needs none while serving projects, files, hashes, dependency edges and — as of
+   October 2026 — fingerprint lookups too, so a key is a configuration choice rather than the price
+   of identifying a jar. Nothing assumes more than its route advertises — a lookup that cannot happen
+   is reported as `Unknown` rather than guessed — and `mcv doctor` prints which route this install
+   uses and what it cannot answer. Keys are never extracted, borrowed or bundled: a route that needs
+   one is simply not used until the user supplies their own. The identity layer follows the same
+   rule: where a route supports `hash_lookup`, a file's hash names the project it belongs to, which
+   is how a jar downloaded by hand stops being an opaque file. CurseForge is read through the
+   community mirror when no key is configured, which is a courtesy rather than a right: requests
+   carry mcv's own user agent. Artifact downloads go through CurseForge's own CDN — its API hands out
+   `edge.forgecdn.net`, which refuses a request without a key, so the same path is fetched from
+   `mediafilez.forgecdn.net`, the official host that does not.
 9. **Non-goal:** promising that a resolution boots the game. Undeclarable conflicts (mixin,
    registry, load order, resource overrides) are reported as heuristics and curated rules, never as
    guarantees.

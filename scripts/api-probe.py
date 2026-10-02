@@ -592,6 +592,65 @@ def probe_curseforge_proxy(p: Probe, base: str, sample: int, pause: float) -> No
             f"file object carries {sorted(present)}, missing {sorted(index_fields - present)}"
             " — the identity layer needs hashes + fingerprint, the graph needs dependencies",
         )
+
+        # The other decisive question: can the mirror name a jar from its bytes, or is a key the
+        # price of identity? Send one of this project's own fingerprints back and require the
+        # matching file to come out.
+        fingerprint = files[0].get("fileFingerprint")
+        sha1 = next(
+            (h["value"] for h in files[0].get("hashes", []) if h.get("algo") == 1), None
+        )
+        if fingerprint is not None and sha1:
+            # Unsigned: the API reports fingerprints that way (most sampled values exceed 2^31 and
+            # none are negative), and the signed spelling finds nothing.
+            status, _, body = call("POST", "/v1/fingerprints", {"fingerprints": [fingerprint]})
+            matches = ((body or {}).get("data") or {}).get("exactMatches") or []
+            agreed = any(
+                any(
+                    h.get("value", "").lower() == sha1.lower()
+                    for h in (m.get("file") or {}).get("hashes", [])
+                )
+                for m in matches
+            )
+            p.check(
+                "cfp.fingerprint_lookup",
+                status == 200 and agreed,
+                f"POST /v1/fingerprints {{{fingerprint}}} → {status}, "
+                f"exactMatches={len(matches)}, sha1 agrees={agreed}"
+                " — a key is not what stands between us and a jar",
+            )
+            # And the negative direction: a fingerprint nobody published must not match.
+            status, _, body = call("POST", "/v1/fingerprints", {"fingerprints": [1]})
+            none_matched = not (((body or {}).get("data") or {}).get("exactMatches"))
+            p.check(
+                "cfp.fingerprint_miss",
+                status == 200 and none_matched,
+                f"POST /v1/fingerprints {{1}} → {status}, no exact matches: {none_matched}",
+            )
+        else:
+            p.skip("cfp.fingerprint_lookup", "sampled file carried no fingerprint or sha1")
+
+    if files:
+        # Both CDN names are asked, because which one answers without a key IS the finding: the API
+        # still hands out `edge.forgecdn.net`, and since July 2026 that host refuses a request with
+        # no key while `mediafilez` serves the same path. One byte each, so this stays a probe.
+        download = files[0].get("downloadUrl") or ""
+        statuses: dict[str, int] = {}
+        for host in ("edge", "mediafilez"):
+            if not download:
+                break
+            url = download.replace("edge.forgecdn.net", f"{host}.forgecdn.net")
+            statuses[host], _, _ = request(
+                "GET", url, headers={"Range": "bytes=0-0", "Accept": "*/*"}
+            )
+        if statuses:
+            p.measure("cfp.cdn_status", statuses)
+            p.check(
+                "cfp.cdn_keyless_host",
+                any(code in (200, 206, 302) for code in statuses.values()),
+                f"range GET without a key → {statuses}: at least one CurseForge CDN host must serve the"
+                " file, or every install needs a key",
+            )
         p.measure("cfp.file_object_keys", sorted(files[0].keys()))
         p.measure("cfp.sync_at", files[0].get("sync_at", "absent"))
         p.measure("cfp.release_indexes", len(data.get("latestFilesIndexes") or []))
@@ -604,7 +663,6 @@ def probe_curseforge_proxy(p: Probe, base: str, sample: int, pause: float) -> No
         "cf.connect",
         "cf.pagination_boundary_allowed",
         "cf.pagination_cap",
-        "cf.fingerprint_lookup",
         "cf.minecraft_versions",
         "cf.minecraft_modloaders",
     ):

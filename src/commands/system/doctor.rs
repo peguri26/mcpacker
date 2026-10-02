@@ -32,11 +32,6 @@ fn sources_line(cfg: &Config) -> String {
         if !caps.hash_lookup {
             notes.push("no hash lookup".to_string());
         }
-        // Asked of the route, not of the key again: the mirror *is* the fallback, so saying it in
-        // the same breath as the route keeps the two from being derived differently.
-        if route == Route::Mirror {
-            notes.push("modpacks fall back to the mirror".to_string());
-        }
         parts.push(match notes.is_empty() {
             true => format!("{} via {}", source.as_str(), route.as_str()),
             false => format!(
@@ -267,13 +262,10 @@ mod tests {
 
         let no_key = sources_line(&cfg);
         assert!(no_key.contains("modrinth via official"), "{no_key}");
+        assert!(no_key.contains("curseforge via mirror"), "{no_key}");
         assert!(
-            no_key.contains("curseforge via mirror"),
-            "with no key the mirror is the only route: {no_key}"
-        );
-        assert!(
-            no_key.contains("no hash lookup"),
-            "the honest cost of using the mirror: {no_key}"
+            !no_key.contains("no hash lookup"),
+            "the mirror answers fingerprints too: a key is not what stands between us and a jar: {no_key}"
         );
 
         cfg.curseforge_key = "secret".to_string();

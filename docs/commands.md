@@ -165,22 +165,28 @@ sodium = "*"
 
 CurseForge is read through whichever route this installation has:
 
-- **its own API** when `mcv config set curseforge-key <key>` has been run: the only route that can
-turn a file fingerprint into a project, and the only one with the full 10k pagination. With it,
-`mcv add <jar>` can identify a file you downloaded from curseforge.com by its MurmurHash2
-fingerprint (seed 1), which is what turns a hand-downloaded jar into a project with dependencies.
+- **its own API** when `mcv config set curseforge-key <key>` has been run: the authoritative source,
+full pagination, and downloads attributed to this tool.
 
-- **the community mirror** (`mod.mcimirror.top`) with no key: projects, files, SHA-1/MD5 hashes,
-murmur2 fingerprints, dependency edges and `downloadUrl` all come back, but there is no fingerprint
-*lookup* endpoint, so a jar whose file id you do not already know cannot be identified that way.
+- **the community mirror** (`mod.mcimirror.top`) with no key. It serves projects, files, SHA-1/MD5
+hashes, murmur2 fingerprints, dependency edges, `downloadUrl` and — since its Rust rewrite —
+`POST /v1/fingerprints`, so **a key is not needed to identify a jar either**: `mcv add` names a file
+downloaded from curseforge.com by its MurmurHash2 fingerprint through the mirror. Its responses use
+the official shapes, which is what lets one set of types read both routes.
+
 - `mcv doctor` prints which route is in use and what it cannot answer, because a refusal is usually
 explained by it.
 
 Two limitations worth knowing before they surprise you: CurseForge publishes no version *number*, so
 a requirement is matched against the file's display name (`19.51.0.418 for Fabric 1.21.1`), which is
 what a pack manifest calls it too; and a file whose author disabled third-party distribution locks
-with an empty URL, so `mcv lock` can record it and `mcv sync` will say it cannot fetch it. Downloads
-always stay pointed at the official CDN, never through the mirror's bandwidth.
+with an empty URL, so `mcv lock` can record it and `mcv sync` will say it cannot fetch it.
+
+Downloads go to CurseForge's own CDN, never through the mirror's bandwidth. The API hands out
+`edge.forgecdn.net`, which now answers a request without an API key with 404 (CurseForge began
+requiring a key for direct CDN downloads in July 2026), so the same path is fetched from
+`mediafilez.forgecdn.net` — the official host that serves it without a key — and `mcv` reports a 401
+rather than failing silently if a host starts insisting.
 
 ---
 

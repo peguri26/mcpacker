@@ -21,7 +21,7 @@ use serde::Deserialize;
 use crate::mc::index::CachedProject;
 use crate::mc::modrinth::{Dependency, Project, Version, VersionFile};
 use crate::mc::resolve::Target;
-use crate::mc::source::{Route, SourceId, qualify};
+use crate::mc::source::{SourceId, qualify};
 use crate::net::download::Downloader;
 
 #[derive(Debug, Deserialize)]
@@ -165,11 +165,20 @@ pub fn murmur2(data: &[u8]) -> u32 {
 
 /// Whether a fingerprint CurseForge reported is the hash we computed.
 ///
-/// The API's field is a 32-bit integer, so a hash with the top bit set can arrive negative while
-/// the maths above produces an unsigned value. Comparing only one of the two spellings would drop
-/// exactly half of all files.
+/// The API reports fingerprints as unsigned 32-bit values — of fifty sampled files, thirty-six exceed
+/// 2^31 and none are negative — but an int32 spelling exists in older tooling, so a value that fits
+/// either reading is accepted. What is *sent* is a different matter: see [`fingerprints_body`].
 pub fn fingerprint_matches(fingerprint: i64, hash: u32) -> bool {
     fingerprint == i64::from(hash) || fingerprint == i64::from(hash as i32)
+}
+
+/// The request body for a fingerprint lookup.
+///
+/// Unsigned, because that is how the API reports fingerprints: sending the signed
+/// reinterpretation would turn every file whose hash has the top bit set — most of them — into a
+/// lookup that finds nothing.
+fn fingerprints_body(hash: u32) -> serde_json::Value {
+    serde_json::json!({ "fingerprints": [i64::from(hash)] })
 }
 
 /// Which published file these bytes are, by fingerprint and by their own SHA-1.
@@ -182,15 +191,11 @@ pub(crate) async fn identify_by_bytes(
     data: &[u8],
     sha1: &str,
 ) -> Result<Option<Version>> {
-    if dl.curseforge.route != Route::Official {
-        anyhow::bail!(
-            "CurseForge cannot look up a file by hash on the mirror route (set a key with 'mcv config set curseforge-key')"
-        );
-    }
-    // The API's schema is a 32-bit signed integer, so that is the spelling it is given. The hash is
-    // computed once: it is only re-checked against the answer, not recomputed per candidate.
+    // Either route can answer this: the mirror gained `/v1/fingerprints`, so a key is no longer a
+    // precondition for naming a jar. A route that cannot answer surfaces as a 404 from the request,
+    // which the caller reports rather than swallows.
     let hash = murmur2(data);
-    let body = serde_json::json!({ "fingerprints": [i64::from(hash as i32)] });
+    let body = fingerprints_body(hash);
     let matches: FingerprintMatches = post(dl, "/fingerprints", &body).await?;
     Ok(best_match(&matches, hash, sha1).and_then(|file| version_of(file.mod_id, file)))
 }
@@ -584,10 +589,18 @@ mod tests {
     }
 
     #[test]
-    fn a_fingerprint_may_be_reported_signed() {
-        // "abcd" hashes above 2^31, so the API can hand it back as a negative int32 while the maths
-        // produces an unsigned value. Accepting only one spelling would lose half of all files.
+    fn a_fingerprint_is_sent_unsigned_even_though_it_can_be_read_signed() {
+        // "abcd" hashes into the high half. The API reports such hashes as large positive numbers,
+        // so a request carrying the signed reinterpretation asks about a file that does not exist.
         let hash = murmur2(b"abcd");
+        assert!(hash > 2_147_483_647, "the sample must be in the high half");
+        let body = fingerprints_body(hash);
+        assert_eq!(
+            body["fingerprints"][0].as_i64(),
+            Some(i64::from(hash)),
+            "sent unsigned: {body}"
+        );
+        // Reading is the tolerant direction: older tooling spells the same hash negative.
         assert!(fingerprint_matches(3376380438, hash));
         assert!(fingerprint_matches(-918586858, hash));
         assert!(!fingerprint_matches(0, hash));

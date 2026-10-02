@@ -2,11 +2,12 @@
 //!
 //! mcv reads from two registries and they are not interchangeable. Modrinth answers a dependency
 //! edge with a project id but never a version range; CurseForge answers with file dependencies and
-//! hashes, but reaches us through a route that changes what is possible: its own API needs a key
-//! and is the only route with hash lookup, while the community mirror (MCIM) needs no key, serves
-//! projects, files, hashes and edges, and has no fingerprint endpoint at all (research §8, probed
-//! 2026-10). A source therefore advertises [`Capabilities`] and callers stop assuming more than
-//! they get: a resolution built without ranges says so, and a lock records what answered it.
+//! hashes, but reaches us through a route that changes what is possible: its own API needs a key,
+//! while the community mirror (MCIM) needs none. As of October 2026 both routes can name a file from
+//! its fingerprint — the mirror gained `/v1/fingerprints`, verified live against a file whose hash
+//! sits above 2^31 — so what remains different is configuration, not capability. A source therefore
+//! advertises [`Capabilities`] and callers stop assuming more than they get: a resolution built
+//! without ranges says so, and a lock records what answered it.
 //!
 //! This module is the vocabulary only. The fetch side lives in [`crate::mc::modrinth`] and, for
 //! CurseForge, in `crate::mc::curseforge`.
@@ -98,22 +99,21 @@ impl SourceId {
                 hash_lookup: true,
                 needs_key: false,
             },
-            // CurseForge's own API: fingerprint lookup, but only with a key.
+            // CurseForge's own API: fingerprint lookup, and the mirror now answers it too.
             //
-            // The mirror has no `/v1/fingerprints` at all, which is why the free route cannot be
-            // asked what a jar is. The lookup is implemented (`curseforge::identify_by_bytes`,
-            // MurmurHash2 of seed 1 against vectors from the reference implementation) but has no
-            // live coverage here: that needs a key.
+            // Verified October 2026 against the mirror's own surface: `POST
+            // /curseforge/v1/fingerprints` returns the official `data.exactMatches[].file` shape, so
+            // a key is no longer what stands between mcv and identifying a jar.
             (SourceId::CurseForge, Route::Official) => Capabilities {
                 dependency_ranges: false,
                 hash_lookup: true,
                 needs_key: true,
             },
-            // The mirror serves projects, files, hashes and edges, but `/v1/fingerprints` is 404
-            // there — a hash you do not already know a file id for cannot be looked up.
+            // The mirror serves projects, files, hashes, edges, download URLs and fingerprints
+            // without a key of ours.
             (SourceId::CurseForge, Route::Mirror) => Capabilities {
                 dependency_ranges: false,
-                hash_lookup: false,
+                hash_lookup: true,
                 needs_key: false,
             },
         }
@@ -243,7 +243,10 @@ mod tests {
     fn capabilities_say_what_a_route_cannot_answer() {
         // The mirror is the only free CurseForge route, and it cannot answer a hash.
         let mirror = SourceId::CurseForge.capabilities(Route::Mirror);
-        assert!(!mirror.hash_lookup, "no /v1/fingerprints on the mirror");
+        assert!(
+            mirror.hash_lookup,
+            "the mirror gained /v1/fingerprints: a key is not what stands between us and a jar"
+        );
         assert!(!mirror.needs_key);
 
         let official = SourceId::CurseForge.capabilities(Route::Official);

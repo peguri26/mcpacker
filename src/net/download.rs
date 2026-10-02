@@ -11,6 +11,24 @@ use crate::util;
 use super::provider::{DownloadProvider, provider_for};
 use crate::mc::source::Route;
 
+/// The host CurseForge's API hands out for its files, and the host that actually serves them to a
+/// request without an API key.
+///
+/// Verified October 2026: the API still reports `edge.forgecdn.net`, and a ranged GET of the same
+/// path answers 404 there while `mediafilez` answers 206 with no credential. Downloads from mcv carry
+/// no key — a key attributes traffic, and we do not ask the user for one — so the host is swapped
+/// rather than letting every CurseForge install fail.
+pub fn keyless_cdn(url: &str) -> String {
+    const EDGE: &str = "https://edge.forgecdn.net";
+    match url.strip_prefix(EDGE) {
+        // Only a real path separator follows the host: `edge.forgecdn.net.evil.example` is not it.
+        Some(rest) if rest.starts_with('/') => {
+            format!("https://mediafilez.forgecdn.net{rest}")
+        }
+        _ => url.to_string(),
+    }
+}
+
 /// Retry budget per file: a stalled or truncated transfer is retried before giving up
 const MAX_ATTEMPTS: usize = 3;
 
@@ -154,7 +172,7 @@ impl Downloader {
     }
 
     pub fn rewrite(&self, url: &str) -> String {
-        self.provider.rewrite(url)
+        keyless_cdn(&self.provider.rewrite(url))
     }
 
     pub async fn get_text(&self, url: &str) -> Result<String> {
@@ -381,5 +399,59 @@ impl Downloader {
             }
         }
         Ok(bytes.to_vec())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_curseforge_file_moves_to_the_host_that_serves_it_without_a_key() {
+        // The API hands out `edge.forgecdn.net`, and a request without a key gets 404 from it while
+        // the same path on `mediafilez` answers. Downloads here carry no key, so the host is what
+        // has to change.
+        assert_eq!(
+            keyless_cdn(
+                "https://edge.forgecdn.net/files/9027/820/jei-1.21.1-fabric-19.51.0.418.jar"
+            ),
+            "https://mediafilez.forgecdn.net/files/9027/820/jei-1.21.1-fabric-19.51.0.418.jar"
+        );
+        // Everything else is left alone, including a host that merely starts with the same text.
+        for url in [
+            "https://cdn.modrinth.com/data/AANobbMI/versions/abc/sodium.jar",
+            "https://piston-data.mojang.com/v1/objects/abc/client.jar",
+            "https://edge.forgecdn.net.evil.example/files/x.jar",
+            "https://edge.forgecdn.net",
+        ] {
+            assert_eq!(keyless_cdn(url), url, "{url}");
+        }
+    }
+
+    #[test]
+    fn a_missing_resource_is_told_apart_from_a_failed_request() {
+        let missing = anyhow::Error::new(HttpStatus {
+            status: 404,
+            url: "https://example.com/x".to_string(),
+        });
+        assert!(is_not_found(&missing));
+
+        let forbidden = anyhow::Error::new(HttpStatus {
+            status: 403,
+            url: "https://example.com/x".to_string(),
+        });
+        assert!(
+            !is_not_found(&forbidden),
+            "a forbidden answer is not a negative one"
+        );
+        assert!(
+            !is_not_found(&anyhow::anyhow!("timed out")),
+            "a network failure is not a negative answer"
+        );
+        assert_eq!(
+            missing.to_string(),
+            "HTTP 404: https://example.com/x",
+            "the message a user sees keeps the status and the url"
+        );
     }
 }

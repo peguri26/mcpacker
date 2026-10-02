@@ -155,8 +155,15 @@ CF 官方分页上限（`index + pageSize <= 10,000`）与边界行为、CF 官�
 实测（2026-10-02，免 key）：
 
 - `GET /curseforge/v1/mods/238222/files/9027820` → 含 **`hashes`（algo 1=sha1、2=md5）**、**`fileFingerprint`（murmur2）**、**`dependencies: [{modId, relationType}]`**、`gameVersions`（含 `Client`/`Server` token）、`releaseType`、`downloadUrl`（`edge.forgecdn.net/files/9027/820/…`，就是路线 ④ 的形状），以及**文件对象上的 `sync_at` 时间戳**（注意：`latestFiles[]` 里没有 `sync_at`，只有单独取文件时才有）。
-- `GET /curseforge/v1/mods/{id}`、`GET /curseforge/v1/mods/search`、`POST /v1/mods`、`POST /v1/mods/files` 均可用。
-- **不可用**：`/v1/games`、`/v1/fingerprints`、`/v1/minecraft/*`（均 404，见 §7）。
+- `GET /curseforge/v1/mods/{id}`、`GET /curseforge/v1/mods/search`、`POST /v1/mods`、`POST /v1/mods/files` 均可用；CDN 也做了映射（`edge.forgecdn.net` / `mediafilez.forgecdn.net` → `mod.mcimirror.top`，`/files/{a}/{b}/{name}` 302 到 `mediafilez`）。
+- **不可用**：`/v1/games`、`/v1/minecraft/*`（均 404，见 §7）。
+
+**2026-10 复验（重要更新）**：MCIM 已重写为 Rust 并补上了 `/curseforge/v1/fingerprints`（`POST`，`{game_id}` 变体也有），**所以指纹查询不再需要 key**：
+
+- `POST /curseforge/v1/fingerprints` body `{"fingerprints": [3381845377]}` → `{"data": {"exactMatches": [{"file": {...}, "id": <modId>, "latestFiles": [...]}], ...}}`，与官方同形。
+- 指纹是 **unsigned int64**：抽样的 50 个文件里 36 个 ≥ 2^31、无负数；同一份文件用 **signed** 形式（`-913121919`）查询会返回 0 命中，用 unsigned（`3381845377`）则命中且返回的 `hashes` 与本地 SHA-1 一致（已实测）。
+
+**CDN 强制鉴权已成事实**（不只是趋势）：官方博客 2026-06-10 宣布、**7 月 16 日起生效**，`edge.forgecdn.net` 直连下载需 `x-api-key`。实测（无 key）：`edge.forgecdn.net/files/9027/820/...` 的 HEAD 返回 302、range GET 返回 **404**；同样路径换到 **`mediafilez.forgecdn.net` 返回 206**；MCIM 的 `/files/...` 也 302 到 `mediafilez` 并 206。即：免 key 下载仍然可行，但要换到官方 CDN 的另一个主机名。
 - 官方要求接入方**登记 User-Agent**（`mcmod-info-mirror/mcim-rust-api#12`），并发布了缓存日期语义文档（`/guide/semantics/freshness`）。
 
 **这推翻了我之前在 ADR 里写的「身份层需要 key」**：MCIM 的 file 对象同时给 sha1 与 murmur2，所以 `sha1/murmur2 → (平台, 项目, 文件)` 的映射可以完全免 key 建立；CF 全量索引也不必自己爬。
@@ -169,11 +176,12 @@ CF 官方分页上限（`index + pageSize <= 10,000`）与边界行为、CF 官�
 
 ### 对 mcv 的选择（建议）
 
-1. **默认走官方 API**：有 key 时优先——最权威、最新，且只有它给 `/v1/fingerprints` 与 10k 分页。
-2. **免 key 时降级到镜像**：MCIM 的全量索引 + 身份字段足以支撑索引层与身份层；cfwidget 只当“项目是否存在”的兜底。
+1. **默认走官方 API**：有 key 时优先——最权威、最新，且下载会计入作者可见的来源统计。
+2. **免 key 时降级到镜像**：MCIM 的全量索引 + 身份字段 + 指纹查询足以支撑索引层、身份层与诊断层；仓库实现即此路线，因此 **key 不是使用前提，只是配置选择**。
 3. **不走路线 ②**（从官方 App 提取 key）：随 App 版本失效，而且是把别人的凭据拿来用；路线 ① 里泄露的 key 同理——会被限流，也会连累上游服务。
-4. **把“哪一条路回答了”写进 lock**：镜像与官方的新鲜度/覆盖不同，同一份 lock 必须能说明事实来源（ADR 0002 §7）。
-5. **礼貌与利益**：MCIM 要求接入方登记 User-Agent（`mcim-rust-api#12`），mcv 应照做；下载默认走官方 CDN，镜像只作加速选项（MCIM 自己也提示镜像下载不计入作者收益）。
+4. **下载走官方 CDN 的免 key 主机**（`mediafilez.forgecdn.net`，同一路径），不把镜像当带宽；镜像只做元数据与身份（以及官方主机彻底封掉时的逃生口）。
+5. **把“哪一条路回答了”写进 lock**：镜像与官方的新鲜度/覆盖不同，同一份 lock 必须能说明事实来源（ADR 0002 §7）。
+6. **礼貌与利益**：MCIM 要求接入方登记 User-Agent（`mcim-rust-api#12`），mcv 照做；下载不计入作者收益的问题通过第 4 条回避。
 
 ## 9. 来源
 
