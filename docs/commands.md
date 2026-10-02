@@ -364,8 +364,12 @@ Diagnostic checks:
 
 - Java compatibility against version manifest.
 - Account token validity and expiration.
-- Duplicate mod detection (different versions of same mod in `mods/`).
+- **Mod graph**: every jar in `mods/` is read (metadata, and the modules bundled inside it), then checked for missing required dependencies, version ranges the installed version fails (evaluated in the declaring loader's own dialect — fabric-loader predicates or Maven ranges), jars built for another loader, two top-level mods claiming one id, declared `breaks`/`conflicts` that are present, and a client-only jar in a server instance. Findings the metadata cannot decide are reported as "cannot verify", never as a violation.
 - Global configuration and API key setup.
+
+Not covered yet: Mixin overlaps, access-widener conflicts, resource overrides, bundled-library version clashes and a curated known-bad list (what ModLint does beyond this).
+
+Facts are read from the bytes, so they are verified against the SHAs in `mcv.lock`, cached under `~/.mcv/jarfacts/` and only exist for jars that were actually downloaded.
 
 ---
 

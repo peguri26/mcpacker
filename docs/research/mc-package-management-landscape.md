@@ -65,6 +65,8 @@ Base：`https://api.curseforge.com`，认证 `x-api-key`（`console.curseforge.c
 
 **诊断半块 —— ModLint**（静态扫 `mods/` 或 `.mrpack`，读 jar 字节，不启动游戏）。它证明"读 jar 拿真约束"是可行的：
 
+> mcv 的 `doctor` 现在也走这条路（`src/mc/jarfacts.rs`），已覆盖 `missing-dependency`、`version-range-violation`（分别用 fabric-loader 谓词与 maven 区间求值）、`wrong-loader`、`duplicate-mod-id`（只算顶层 mod；Fabric 的嵌套模块是正常去重）、`declared-incompatibility` 与侧别；**尚未**做 mixin-overlap、resource-override、bundled-library-clash、access-widener 与 curated masterlist。
+
 | finding | 说明 |
 |---|---|
 | `missing-dependency` | 声明的必需依赖不在集合里 |

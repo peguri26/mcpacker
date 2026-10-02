@@ -1,5 +1,3 @@
-use std::collections::HashMap;
-
 use anyhow::Result;
 
 use crate::core::config::Config;
@@ -55,33 +53,77 @@ pub async fn run(json: bool) -> Result<()> {
             ),
         }
 
-        // Duplicate mod detection in mods/
-        let mut by_stem: HashMap<String, Vec<String>> = HashMap::new();
-        if let Ok(entries) = std::fs::read_dir(dir.join("mods")) {
-            for e in entries.flatten() {
-                let name = e.file_name().to_string_lossy().to_string();
-                if name.ends_with(".jar") {
-                    let stem = name
-                        .trim_end_matches(".jar")
-                        .split(|c: char| c.is_ascii_digit())
-                        .next()
-                        .unwrap_or(&name)
-                        .to_string();
-                    by_stem.entry(stem).or_default().push(name);
+        // Mods: what the jars on disk actually declare about each other.
+        //
+        // The lock says what should be there; the bytes say what is. Jars the lock does not know
+        // about (a local file, `add --no-save`) are read too, so nothing is invisible.
+        let mods_dir = dir.join("mods");
+        let mut entries: Vec<(String, String, String, Option<crate::mc::jarfacts::JarFacts>)> =
+            Vec::new();
+        if let Some(lock) = &lock {
+            for m in lock.mods.iter().filter(|m| m.path == "mods") {
+                let path = dir.join(&m.path).join(&m.filename);
+                if !path.exists() {
+                    continue;
                 }
+                let facts = crate::mc::jarfacts::read_cached(&m.sha1, &path).ok();
+                entries.push((m.slug.clone(), m.filename.clone(), m.side.clone(), facts));
             }
         }
-        let dupes: Vec<&Vec<String>> = by_stem.values().filter(|v| v.len() > 1).collect();
-        if dupes.is_empty() {
-            report("ok", "mods/ has no duplicate mod files".to_string(), None);
+        if let Ok(dir_entries) = std::fs::read_dir(&mods_dir) {
+            for entry in dir_entries.flatten() {
+                let name = entry.file_name().to_string_lossy().to_string();
+                if !name.ends_with(".jar") || entries.iter().any(|(_, f, _, _)| f == &name) {
+                    continue;
+                }
+                let facts = crate::mc::jarfacts::read(&entry.path()).ok();
+                entries.push((name.clone(), name, "both".to_string(), facts));
+            }
+        }
+        let installed: Vec<crate::mc::jarfacts::Installed> = entries
+            .iter()
+            .map(|(slug, filename, side, facts)| crate::mc::jarfacts::Installed {
+                slug,
+                filename,
+                side,
+                facts: facts.as_ref(),
+            })
+            .collect();
+        let loader = i.instance.loader.clone();
+        let findings = crate::mc::jarfacts::check(
+            &installed,
+            &loader,
+            crate::commands::mods::lock::instance_side(&dir),
+        );
+        if installed.is_empty() {
+            report("ok", "mods/ is empty".to_string(), None);
+        } else if findings.is_empty() {
+            report(
+                "ok",
+                format!(
+                    "mods/: {} jars checked, no dependency or loader problems",
+                    installed.len()
+                ),
+                None,
+            );
         } else {
-            for d in &dupes {
-                let joined = d.join(" / ");
-                report(
-                    "error",
-                    format!("suspected duplicate mods: {joined}"),
-                    Some(format!("duplicate mod: {joined}")),
-                );
+            for finding in &findings {
+                let mut message = format!("{}: {}", finding.project, finding.message);
+                if let Some(fix) = &finding.fix {
+                    message.push_str(&format!(" ({fix})"));
+                }
+                let issue = match finding.severity {
+                    crate::mc::resolve::Severity::Blocker => {
+                        Some(format!("{}: {}", finding.project, finding.message))
+                    }
+                    _ => None,
+                };
+                let status = match finding.severity {
+                    crate::mc::resolve::Severity::Blocker => "error",
+                    crate::mc::resolve::Severity::Warning => "warn",
+                    crate::mc::resolve::Severity::Note => "info",
+                };
+                report(status, message, issue);
             }
         }
 

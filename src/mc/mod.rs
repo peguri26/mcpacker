@@ -1,6 +1,7 @@
 pub mod assets;
 pub mod fabric;
 pub mod index;
+pub mod jarfacts;
 pub mod manifest;
 pub mod modpack;
 pub mod modrinth;

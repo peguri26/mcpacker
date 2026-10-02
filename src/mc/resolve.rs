@@ -78,7 +78,7 @@ pub enum Channel {
 }
 
 /// Where a mod may run. `Unknown` means the platform did not say.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Environment {
     ClientAndServer,
     ClientOnly,
