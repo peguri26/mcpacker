@@ -120,8 +120,12 @@ Add mod, resource pack, shader pack, or local jar file to instance.
 mcv add <slug|local_path|url> [--type <mod|resourcepack|shader>] [--no-deps] [--no-save]
 ```
 
-- `<slug>`: Modrinth project slug (e.g. `sodium`).
-- `<local_path>`: Local `.jar` file path, copied to `mods/` and recorded into `mcv.lock`.
+- `<slug>`: Modrinth project slug (e.g. `sodium`). A project key from another registry carries its prefix (`cf:238222`); in `mcv.toml` such a key needs quoting (`"cf:jei" = "*"`), because TOML bare keys cannot hold a colon.
+- `<local_path>`: Local `.jar` file path, copied to `mods/` and recorded into `mcv.lock`. These bytes are looked up against the registry index, so a jar downloaded by hand is *identified* rather than left as an opaque file:
+  - identified ("hand.jar is sodium mc1.21.1-0.6.13-fabric (modrinth)") — the project enters the dependency graph, its dependencies are resolved, and the version you handed over is the one the lock keeps, under its own file name so nothing is re-downloaded;
+  - not published ("not published on Modrinth; recorded as a local file") — the lock entry is the only record of the file, and `doctor` will say it declares nothing it can check;
+  - not looked up at all with `--no-fetch`;
+  - a file whose bytes are already installed is reported as already installed and the copy is withdrawn, because two jars holding one mod id is what a loader complains about at startup.
 - `--type`: Target type: `mod` (default), `resourcepack`, `shader`.
 - `--no-deps`: Skip recursive resolution of required dependencies.
 - `--no-save`: Download and lock only without writing to `mcv.toml [dependencies]`.

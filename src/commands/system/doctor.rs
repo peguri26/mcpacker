@@ -3,6 +3,49 @@ use anyhow::Result;
 use crate::core::config::Config;
 use crate::core::instance::Instance;
 use crate::core::lock::Lock;
+use crate::mc::source::{Route, SourceId};
+
+/// Which registry routes this install can use, and what each of them can answer.
+///
+/// Printed because it explains refusals: a `cf:` key is read through whichever route is
+/// configured, and the routes differ in what they can look up — the community mirror needs no key
+/// but has no fingerprint endpoint, so a jar can only be identified by hand-supplied file ids
+/// there. One line, and the user knows which of their expectations is wrong.
+fn sources_line(cfg: &Config) -> String {    let mut parts = Vec::new();
+    for source in [SourceId::Modrinth, SourceId::CurseForge] {
+        let route = match source {
+            // Modrinth is read from its own API; the configured download mirror (bmclapi and
+            // friends) rewrites artifacts, not metadata.
+            SourceId::Modrinth => Route::Official,
+            // With no key of its own, CurseForge is only reachable through the mirror.
+            SourceId::CurseForge => match cfg.curseforge_key.is_empty() {
+                true => Route::Mirror,
+                false => Route::Official,
+            },
+        };
+        let caps = source.capabilities(route);
+        let mut notes = Vec::new();
+        if caps.needs_key {
+            notes.push("key configured".to_string());
+        }
+        if !caps.hash_lookup {
+            notes.push("no hash lookup".to_string());
+        }
+        if source == SourceId::CurseForge && cfg.curseforge_key.is_empty() {
+            notes.push("modpacks fall back to the mirror".to_string());
+        }
+        parts.push(match notes.is_empty() {
+            true => format!("{} via {}", source.as_str(), route.as_str()),
+            false => format!(
+                "{} via {} ({})",
+                source.as_str(),
+                route.as_str(),
+                notes.join(", ")
+            ),
+        });
+    }
+    format!("sources: {}", parts.join("; "))
+}
 
 /// Environment diagnosis: Java match / token validity / duplicate mods / config
 pub async fn run(json: bool) -> Result<()> {
@@ -187,14 +230,7 @@ pub async fn run(json: bool) -> Result<()> {
         format!("mirror={} concurrency={}", cfg.mirror, cfg.concurrency),
         None,
     );
-    if cfg.curseforge_key.is_empty() {
-        report(
-            "info",
-            "curseforge-key is not configured (CurseForge modpacks fall back to public proxy)"
-                .to_string(),
-            None,
-        );
-    }
+    report("info", sources_line(&cfg), None);
 
     if json {
         let v = serde_json::json!({ "issues": issues, "ok": issues.is_empty(), "checks": items });
@@ -205,6 +241,9 @@ pub async fn run(json: bool) -> Result<()> {
             match i["status"].as_str().unwrap_or("") {
                 "ok" => crate::util::info(msg),
                 "error" => crate::util::error(msg),
+                // A fact about the environment, not a problem with it: an info line that prints as
+                // a warning trains people to ignore warnings.
+                "info" => crate::util::info(msg),
                 _ => crate::util::warn(msg),
             };
         }
@@ -213,4 +252,34 @@ pub async fn run(json: bool) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_sources_line_says_what_each_route_can_answer() {
+        let mut cfg = Config::default();
+
+        let no_key = sources_line(&cfg);
+        assert!(no_key.contains("modrinth via official"), "{no_key}");
+        assert!(
+            no_key.contains("curseforge via mirror"),
+            "with no key the mirror is the only route: {no_key}"
+        );
+        assert!(
+            no_key.contains("no hash lookup"),
+            "the honest cost of using the mirror: {no_key}"
+        );
+
+        cfg.curseforge_key = "secret".to_string();
+        let with_key = sources_line(&cfg);
+        assert!(with_key.contains("curseforge via official"), "{with_key}");
+        assert!(with_key.contains("key configured"), "{with_key}");
+        assert!(
+            !with_key.contains("no hash lookup"),
+            "a key buys the fingerprint endpoint back: {with_key}"
+        );
+    }
 }

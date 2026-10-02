@@ -757,15 +757,32 @@ impl<'a> Solver<'a> {
                 } else {
                     (DiagnosticKind::UnknownDependencyVersion, Severity::Warning)
                 };
+                // A key from another registry is not an unknown project: saying which registry
+                // could not be read is the difference between "we have never heard of this" and
+                // "you have not configured the route that knows it".
+                let (message, fix) = match crate::mc::source::parse_project(request).0 {
+                    crate::mc::source::SourceId::Modrinth => (
+                        format!(
+                            "{canonical} is not in the index (offline, or a project this build cannot read)"
+                        ),
+                        "refresh the index, or provide the file by hand".to_string(),
+                    ),
+                    source => (
+                        format!(
+                            "{canonical} is not in the index: {} is not configured",
+                            source.as_str()
+                        ),
+                        "run 'mcv doctor' to see which registry routes this install can use"
+                            .to_string(),
+                    ),
+                };
                 self.diagnose(
                     kind,
                     severity,
                     canonical.clone(),
                     chain,
-                    format!(
-                        "{canonical} is not in the index (offline, or a source this build cannot read)"
-                    ),
-                    Some("refresh the index, or provide the file by hand".to_string()),
+                    message,
+                    Some(fix),
                 );
                 return Taken::Failed;
             }

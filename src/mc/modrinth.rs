@@ -139,6 +139,21 @@ pub(crate) async fn get_versions(
     Ok(versions)
 }
 
+/// Which version of which project owns these bytes.
+///
+/// Modrinth indexes every published file by hash, so a jar the user downloaded by hand can be
+/// named from its contents alone — that is what lets it join the dependency graph instead of
+/// staying an opaque file. `None` means no project claims the hash, which is a real answer: plenty
+/// of jars are built locally, and reporting those as a failure would be a lie.
+pub(crate) async fn version_by_hash(dl: &Downloader, sha1: &str) -> Result<Option<Version>> {
+    let url = format!("{API_BASE}/version_file/{sha1}?algorithm=sha1");
+    let Some(text) = dl.get_text_or_none(&url).await? else {
+        return Ok(None);
+    };
+    let version: Version = serde_json::from_str(&text).context("解析哈希查询响应失败")?;
+    Ok(Some(version))
+}
+
 /// 按加载器 + 游戏版本过滤，再按范围匹配；优先 release 类型（没有才 beta/alpha）。
 /// 只有 mod 类型按实例加载器过滤（shader/resourcepack 的 loader 是 iris 等）
 fn pick_version<'a>(

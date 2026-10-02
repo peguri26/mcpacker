@@ -77,7 +77,19 @@ output as a plan plus a diagnostic report, mirroring the `SyncPlan` split from A
    reproduced later. The lock is *universal*: instance side is a marker (`LockedMod.side`) applied
    by `sync`, not a solve constraint, so one lock serves client and server (uv's universal
    resolution).
-8. **Non-goal:** promising that a resolution boots the game. Undeclarable conflicts (mixin,
+8. **A project key names its registry, and a route declares what it can answer.** A key from the
+   default registry stays bare (`sodium`, `AANobbMI`) and a key from any other carries its prefix
+   (`cf:238222`), so every existing lock keeps its meaning and only the non-default case is marked.
+   What can be answered is a property of the *route*, not of the registry: CurseForge's own API can
+   turn a file fingerprint into a project but needs a key, while the community mirror serves
+   projects, files, hashes and dependency edges with no key and has no fingerprint endpoint at all.
+   Nothing assumes more than its route advertises — a lookup that cannot happen is reported as
+   `Unknown` rather than guessed — and `mcv doctor` prints which routes this install can use. Keys
+   are never extracted, borrowed or bundled: a route that needs one is simply not used until the
+   user supplies their own. The identity layer follows the same rule: where a route supports
+   `hash_lookup`, a file's hash names the project it belongs to, which is how a jar downloaded by
+   hand stops being an opaque file.
+9. **Non-goal:** promising that a resolution boots the game. Undeclarable conflicts (mixin,
    registry, load order, resource overrides) are reported as heuristics and curated rules, never as
    guarantees.
 

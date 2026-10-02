@@ -1,0 +1,215 @@
+//! Which registry a project comes from, and what can be asked of it.
+//!
+//! mcv reads from two registries and they are not interchangeable. Modrinth answers a dependency
+//! edge with a project id but never a version range; CurseForge answers with file dependencies and
+//! hashes, but reaches us through a route that changes what is possible: its own API needs a key
+//! and is the only route with hash lookup, while the community mirror (MCIM) needs no key, serves
+//! projects, files, hashes and edges, and has no fingerprint endpoint at all (research §8, probed
+//! 2026-10). A source therefore advertises [`Capabilities`] and callers stop assuming more than
+//! they get: a resolution built without ranges says so, and a lock records what answered it.
+//!
+//! This module is the vocabulary only. The fetch side lives in [`crate::mc::modrinth`] and, for
+//! CurseForge, in `crate::mc::curseforge`.
+
+use serde::{Deserialize, Serialize};
+
+/// The registries mcv can read.
+///
+/// Modrinth is the default because it is the only one reachable without configuration: a bare
+/// project key means Modrinth, so every lock written before this module existed keeps its meaning.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SourceId {
+    #[default]
+    Modrinth,
+    CurseForge,
+}
+
+impl SourceId {
+    /// The name written in a lock and printed in reports.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SourceId::Modrinth => "modrinth",
+            SourceId::CurseForge => "curseforge",
+        }
+    }
+
+    /// The prefix that qualifies a key from this source. The default source needs none.
+    pub fn prefix(self) -> &'static str {
+        match self {
+            SourceId::Modrinth => "mr",
+            SourceId::CurseForge => "cf",
+        }
+    }
+
+    pub fn parse(name: &str) -> Option<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "mr" | "modrinth" => Some(SourceId::Modrinth),
+            "cf" | "curseforge" => Some(SourceId::CurseForge),
+            _ => None,
+        }
+    }
+}
+
+/// How a registry is being reached. The registry is the same either way; what it can answer is not.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Route {
+    /// The registry's own API, with the user's key when it needs one.
+    #[default]
+    Official,
+    /// A third-party mirror that holds its own access, reached with no key of ours.
+    Mirror,
+}
+
+impl Route {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Route::Official => "official",
+            Route::Mirror => "mirror",
+        }
+    }
+}
+
+/// What a source can be asked over a given route.
+///
+/// Read these before assuming anything is checkable. The tri-state rule at the resolution layer is
+/// the consequence: what a source cannot answer stays `Unknown` and is reported, never guessed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Capabilities {
+    /// Dependency edges carry version requirements, not merely "requires this project".
+    pub dependency_ranges: bool,
+    /// A file hash can be turned into a project and version without knowing either.
+    pub hash_lookup: bool,
+    /// Reading requires a credential the user has to supply.
+    pub needs_key: bool,
+}
+
+impl SourceId {
+    /// What this source answers over this route.
+    ///
+    /// Not a guess: each field is what the probe script verified in October 2026, and the mirror's
+    /// missing fingerprint endpoint is why CurseForge hash lookup has a key requirement attached.
+    pub fn capabilities(self, route: Route) -> Capabilities {
+        match (self, route) {
+            // Modrinth publishes dependency lists without ranges, and indexes every file by hash.
+            (SourceId::Modrinth, _) => Capabilities {
+                dependency_ranges: false,
+                hash_lookup: true,
+                needs_key: false,
+            },
+            // CurseForge's own API: fingerprint lookup, but only with a key.
+            (SourceId::CurseForge, Route::Official) => Capabilities {
+                dependency_ranges: false,
+                hash_lookup: true,
+                needs_key: true,
+            },
+            // The mirror serves projects, files, hashes and edges, but `/v1/fingerprints` is 404
+            // there — a hash you do not already know a file id for cannot be looked up.
+            (SourceId::CurseForge, Route::Mirror) => Capabilities {
+                dependency_ranges: false,
+                hash_lookup: false,
+                needs_key: false,
+            },
+        }
+    }
+}
+
+/// Split a project key from `mcv.toml`, a lock entry or a dependency edge into its source and its
+/// key.
+///
+/// Written `<prefix>:<key>` for a non-default source (`cf:238222`) and bare otherwise (`sodium`,
+/// `AANobbMI`). Qualifying Modrinth would rewrite every existing lock for no gain, and only the
+/// non-default source has to be distinguishable: a CurseForge mod id is a number, a Modrinth id is
+/// not, but relying on that would be relying on a coincidence.
+pub fn parse_project(spec: &str) -> (SourceId, String) {
+    let spec = spec.trim();
+    match spec.split_once(':') {
+        Some((prefix, rest)) if !rest.is_empty() => match SourceId::parse(prefix) {
+            Some(source) => {
+                // `mr:sodium` and `sodium` are the same key; normalising keeps one spelling in
+                // the lock instead of two ways to mean one project.
+                (source, qualify(source, rest.trim()))
+            }
+            None => (SourceId::default(), spec.to_string()),
+        },
+        _ => (SourceId::default(), spec.to_string()),
+    }
+}
+
+/// The storage form of a project key: bare for the default source, prefixed otherwise.
+pub fn qualify(source: SourceId, key: &str) -> String {
+    match source {
+        SourceId::Modrinth => key.to_string(),
+        _ => format!("{}:{}", source.prefix(), key),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_bare_key_is_modrinth_and_keeps_its_spelling() {
+        for spec in ["sodium", "AANobbMI"] {
+            let (source, key) = parse_project(spec);
+            assert_eq!(source, SourceId::Modrinth);
+            assert_eq!(key, spec, "{spec}");
+        }
+        assert_eq!(
+            parse_project("  sodium  "),
+            (SourceId::Modrinth, "sodium".to_string()),
+            "surrounding space is the user's, not part of the key"
+        );
+    }
+
+    #[test]
+    fn a_curseforge_key_keeps_its_prefix_so_two_registries_cannot_collide() {
+        let (source, key) = parse_project("cf:238222");
+        assert_eq!(source, SourceId::CurseForge);
+        assert_eq!(key, "cf:238222");
+        assert_eq!(qualify(source, "238222"), key);
+    }
+
+    #[test]
+    fn modrinth_prefixes_are_normalised_away() {
+        for spec in ["mr:sodium", "modrinth:sodium"] {
+            assert_eq!(parse_project(spec), (SourceId::Modrinth, "sodium".to_string()));
+        }
+        assert_eq!(
+            parse_project("curseforge:jei"),
+            (SourceId::CurseForge, "cf:jei".to_string())
+        );
+    }
+
+    #[test]
+    fn something_that_is_not_a_source_is_part_of_the_key() {
+        // Modrinth slugs cannot contain a colon, but a key that does is still a key: guessing a
+        // source from its shape would make an unknown project silently unrepresentable.
+        for spec in ["weird:thing", "cf:", ":", "  "] {
+            let (source, key) = parse_project(spec);
+            assert_eq!(source, SourceId::Modrinth, "{spec}");
+            assert_eq!(key, spec.trim(), "{spec}");
+        }
+    }
+
+    #[test]
+    fn capabilities_say_what_a_route_cannot_answer() {
+        // The mirror is the only free CurseForge route, and it cannot answer a hash.
+        let mirror = SourceId::CurseForge.capabilities(Route::Mirror);
+        assert!(!mirror.hash_lookup, "no /v1/fingerprints on the mirror");
+        assert!(!mirror.needs_key);
+
+        let official = SourceId::CurseForge.capabilities(Route::Official);
+        assert!(official.hash_lookup);
+        assert!(official.needs_key, "the honest reason to ask for a key");
+
+        // Modrinth answers hashes either way, and never invents ranges it does not publish.
+        for route in [Route::Official, Route::Mirror] {
+            let caps = SourceId::Modrinth.capabilities(route);
+            assert!(caps.hash_lookup);
+            assert!(!caps.needs_key);
+            assert!(!caps.dependency_ranges);
+        }
+    }
+}

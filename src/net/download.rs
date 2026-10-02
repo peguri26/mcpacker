@@ -13,6 +13,31 @@ use super::provider::{DownloadProvider, provider_for};
 /// Retry budget per file: a stalled or truncated transfer is retried before giving up
 const MAX_ATTEMPTS: usize = 3;
 
+/// A response that is an answer rather than a failure.
+///
+/// "No file is registered under this hash" is how a registry says it does not know something, and
+/// the caller has to be able to tell that apart from "the request failed". Matching on the text of
+/// an error would break the moment the message is reworded, so the status stays structured.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HttpStatus {
+    pub status: u16,
+    pub url: String,
+}
+
+impl std::fmt::Display for HttpStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "HTTP {}: {}", self.status, self.url)
+    }
+}
+
+impl std::error::Error for HttpStatus {}
+
+/// Whether this failure means "the registry does not have it", which is not an error.
+pub fn is_not_found(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<HttpStatus>()
+        .is_some_and(|s| s.status == 404)
+}
+
 #[derive(Clone)]
 pub struct Downloader {
     pub client: reqwest::Client,
@@ -81,6 +106,19 @@ impl Downloader {
     pub async fn get_text(&self, url: &str) -> Result<String> {
         let bytes = self.fetch(url, None).await?;
         String::from_utf8(bytes).context("响应不是 UTF-8")
+    }
+
+    /// Like `get_text`, but a 404 is an answer (`None`) instead of an error.
+    ///
+    /// For lookups whose expected outcome is "nothing here" — a file hash no project claims, for
+    /// instance — the alternative is a caller that cannot distinguish a negative answer from a
+    /// broken network, which is exactly the distinction the tri-state rule rests on.
+    pub async fn get_text_or_none(&self, url: &str) -> Result<Option<String>> {
+        match self.get_text(url).await {
+            Ok(text) => Ok(Some(text)),
+            Err(e) if is_not_found(&e) => Ok(None),
+            Err(e) => Err(e),
+        }
     }
 
     /// 下载到 dest；已存在且 sha1 正确则跳过；失败重试一次
@@ -188,7 +226,12 @@ impl Downloader {
             .await
             .with_context(|| format!("request failed: {url}"))?;
         if !resp.status().is_success() {
-            bail!("HTTP {}: {url}", resp.status());
+            // Structured so a caller can treat "the registry does not know this" as an answer.
+            return Err(HttpStatus {
+                status: resp.status().as_u16(),
+                url: url.to_string(),
+            }
+            .into());
         }
         let bytes = resp
             .bytes()
