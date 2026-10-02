@@ -99,9 +99,14 @@ impl SourceId {
                 needs_key: false,
             },
             // CurseForge's own API: fingerprint lookup, but only with a key.
+            //
+            // `hash_lookup` is false for both routes because mcv does not use the endpoint yet —
+            // reaching it needs murmur2 hashing, and the mirror cannot answer it at all. Advertising
+            // a lookup the code never performs would be the one kind of lie this table exists to
+            // prevent.
             (SourceId::CurseForge, Route::Official) => Capabilities {
                 dependency_ranges: false,
-                hash_lookup: true,
+                hash_lookup: false,
                 needs_key: true,
             },
             // The mirror serves projects, files, hashes and edges, but `/v1/fingerprints` is 404
@@ -217,8 +222,12 @@ mod tests {
         assert!(!mirror.needs_key);
 
         let official = SourceId::CurseForge.capabilities(Route::Official);
-        assert!(official.hash_lookup);
         assert!(official.needs_key, "the honest reason to ask for a key");
+        assert!(
+            !official.hash_lookup,
+            "the endpoint exists but mcv does not call it, and a capability table that flatters us \
+             is worse than one that admits the gap"
+        );
 
         // Modrinth answers hashes either way, and never invents ranges it does not publish.
         for route in [Route::Official, Route::Mirror] {

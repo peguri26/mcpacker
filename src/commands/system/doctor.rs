@@ -278,8 +278,9 @@ mod tests {
         assert!(with_key.contains("curseforge via official"), "{with_key}");
         assert!(with_key.contains("key configured"), "{with_key}");
         assert!(
-            !with_key.contains("no hash lookup"),
-            "a key buys the fingerprint endpoint back: {with_key}"
+            with_key.contains("no hash lookup"),
+            "a key switches the route, but the fingerprint lookup is not wired up yet, so the \
+             report must not imply it is: {with_key}"
         );
     }
 }

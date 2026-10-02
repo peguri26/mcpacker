@@ -279,7 +279,15 @@ async fn identify(
 ) -> Option<(index::CachedProject, modrinth::Version)> {
     let version = match modrinth::version_by_hash(dl, &jar.sha1).await {
         Ok(Some(version)) => version,
-        Ok(None) => return None,
+        // Say which registry could not answer, so a CurseForge-only file does not look like a file
+        // that does not exist anywhere.
+        Ok(None) => {
+            util::info(format!(
+                "{} is not published on Modrinth; recorded as a local file (CurseForge files cannot be looked up by hash yet)",
+                jar.filename
+            ));
+            return None;
+        }
         Err(e) => {
             util::warn(format!(
                 "could not identify {}: {e:#} (kept as a local file)",
