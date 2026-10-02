@@ -91,9 +91,11 @@ pub enum Environment {
 pub enum Requirement {
     /// No constraint beyond "a version that fits the target".
     Any,
-    /// A prefix/range over the dependency's own version number (`0.8`, `v2.1`), evaluated by
-    /// [`crate::mc::modrinth::range_matches`] until the jar-facts layer supplies real dialects.
+    /// A prefix match over the dependency's own version number (`0.8`, `v2.1`), as `mcv.toml`
+    /// declares it.
     Range(String),
+    /// A module's own predicate, read from the bytes: fabric-loader's grammar or Maven's.
+    Module { range: String, dialect: Dialect },
 }
 
 /// The kind of edge a dependency is.
@@ -169,6 +171,17 @@ pub enum Known {
 /// Candidate source. The registry index, the jar-facts layer and the lock all implement this.
 pub trait CandidateIndex {
     fn lookup(&self, project: &str) -> Known;
+
+    /// Edges declared by the *bytes* of an artifact we already have, keyed by SHA-1.
+    ///
+    /// Only downloaded jars can answer this (a candidate is not on disk when it is picked), which
+    /// is why these refine a resolution instead of driving it: they replace the registry's coarse
+    /// `Any` requirements with the ranges a mod actually declares, and add edges a registry may
+    /// never have been told about.
+    fn jar_edges(&self, sha1: &str) -> Vec<Edge> {
+        let _ = sha1;
+        Vec::new()
+    }
 }
 
 /// A dependency directly declared by the user in `mcv.toml [dependencies]`.
@@ -179,14 +192,8 @@ pub struct Declared {
     pub requirement: Requirement,
 }
 
-/// The three-valued answer to "does this dependency hold?".
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Truth {
-    Satisfied,
-    Violated,
-    /// Not enough information. Never counts as satisfied.
-    Unknown,
-}
+pub use crate::mc::verreq::{Dialect, Truth};
+use crate::mc::verreq::satisfies;
 
 /// Severity ladder: a `Blocker` makes a resolution incomplete, a `Warning` is reported without
 /// stopping it, and a `Note` is context (produced by the curated rule set).
@@ -306,11 +313,10 @@ pub fn resolve(
     while let Some(i) = queue.pop_front() {
         let parent = solver.selected[i].clone();
         let chain = solver.path_of(&parent.slug);
-        let edges: Vec<Edge> = parent
-            .dependencies
-            .iter()
+        let edges: Vec<Edge> = solver
+            .edges_of(&parent)
+            .into_iter()
             .filter(|e| e.kind == EdgeKind::Required)
-            .cloned()
             .collect();
         for edge in edges {
             if let Taken::Selected(_) =
@@ -346,11 +352,17 @@ pub fn evaluate(edge: &Edge, selected: &[Candidate], index: &dyn CandidateIndex)
         .collect();
 
     match edge.kind {
+        // A `breaks`/`incompatible` edge is a negative constraint, so it is satisfied by *not*
+        // matching: sodium breaks iris <1.8.13, not every iris.
         EdgeKind::Incompatible => {
             if matching.is_empty() {
                 Truth::Satisfied
             } else {
-                Truth::Violated
+                match holds(edge, &matching) {
+                    Truth::Satisfied => Truth::Violated,
+                    Truth::Violated => Truth::Satisfied,
+                    Truth::Unknown => Truth::Unknown,
+                }
             }
         }
         EdgeKind::Optional | EdgeKind::Embedded => {
@@ -378,15 +390,12 @@ pub fn evaluate(edge: &Edge, selected: &[Candidate], index: &dyn CandidateIndex)
 /// `Unknown` beats `Violated`: a candidate that cannot name its version (a local jar, an
 /// un-fingerprinted file) leaves the question open instead of answering "no".
 fn holds(edge: &Edge, matching: &[&Candidate]) -> Truth {
-    if edge.requirement == Requirement::Any {
-        return Truth::Satisfied;
-    }
     let mut unknown = false;
     for candidate in matching {
-        if candidate.version_number.trim().is_empty() {
-            unknown = true;
-        } else if requirement_ok(candidate, Some(&edge.requirement)) {
-            return Truth::Satisfied;
+        match verdict(candidate, Some(&edge.requirement)) {
+            Truth::Satisfied => return Truth::Satisfied,
+            Truth::Unknown => unknown = true,
+            Truth::Violated => {}
         }
     }
     if unknown {
@@ -436,19 +445,29 @@ fn excluded_by_date(candidate: &Candidate, target: &Target) -> bool {
 
 /// Is the requirement satisfied by a version number we actually know?
 fn requirement_ok(candidate: &Candidate, requirement: Option<&Requirement>) -> bool {
+    verdict(candidate, requirement) == Truth::Satisfied
+}
+
+/// Three-valued: a candidate that cannot name its version leaves the question open.
+fn verdict(candidate: &Candidate, requirement: Option<&Requirement>) -> Truth {
+    let known = !candidate.version_number.trim().is_empty();
     match requirement {
-        None | Some(Requirement::Any) => true,
-        Some(Requirement::Range(range)) => {
-            !candidate.version_number.trim().is_empty()
-                && crate::mc::modrinth::range_matches(&candidate.version_number, range)
-        }
+        None | Some(Requirement::Any) => Truth::Satisfied,
+        Some(Requirement::Range(range)) => match known {
+            true => satisfies(Dialect::Prefix, range, &candidate.version_number),
+            false => Truth::Unknown,
+        },
+        Some(Requirement::Module { range, dialect }) => match known {
+            true => satisfies(*dialect, range, &candidate.version_number),
+            false => Truth::Unknown,
+        },
     }
 }
 
 fn requirement_text(requirement: &Requirement) -> String {
     match requirement {
         Requirement::Any => "*".to_string(),
-        Requirement::Range(range) => range.clone(),
+        Requirement::Range(range) | Requirement::Module { range, .. } => range.clone(),
     }
 }
 
@@ -758,12 +777,34 @@ impl<'a> Solver<'a> {
         }
     }
 
+    /// Edges declared by the registry plus whatever the jar's own metadata declares.
+    ///
+    /// The bytes win where both speak about the same dependency and kind: a registry edge is a
+    /// hint with no version range, while the jar names the range it actually needs. Edges only the
+    /// registry knows are kept, because it may name a project the jar spells differently.
+    fn edges_of(&self, candidate: &Candidate) -> Vec<Edge> {
+        let jar = self.index.jar_edges(&candidate.sha1);
+        if jar.is_empty() {
+            return candidate.dependencies.clone();
+        }
+        let mut merged = jar;
+        for edge in &candidate.dependencies {
+            let declared = merged
+                .iter()
+                .any(|j| j.project == edge.project && j.kind == edge.kind);
+            if !declared {
+                merged.push(edge.clone());
+            }
+        }
+        merged
+    }
+
     /// Edges that can only be judged once the whole selection is known.
     fn evaluate_edges(&mut self) {
         let mut extra: Vec<Diagnostic> = Vec::new();
         for candidate in &self.selected {
             let chain = self.path_of(&candidate.slug);
-            for edge in &candidate.dependencies {
+            for edge in self.edges_of(candidate) {
                 let target = self
                     .selected
                     .iter()
@@ -774,7 +815,7 @@ impl<'a> Solver<'a> {
                     EdgeKind::Required => {
                         let Some(target) = target else { continue };
                         let required = requirement_text(&edge.requirement);
-                        match evaluate(edge, &self.selected, self.index) {
+                        match evaluate(&edge, &self.selected, self.index) {
                             Truth::Satisfied => {}
                             Truth::Violated => extra.push(Diagnostic {
                                 severity: Severity::Blocker,
@@ -803,18 +844,25 @@ impl<'a> Solver<'a> {
                         }
                     }
                     EdgeKind::Incompatible => {
-                        if evaluate(edge, &self.selected, self.index) == Truth::Violated {
+                        if evaluate(&edge, &self.selected, self.index) == Truth::Violated {
                             let other = target
                                 .map(|t| t.slug.clone())
                                 .unwrap_or_else(|| edge.project.clone());
+                            let other_version = target
+                                .map(|t| t.version_number.clone())
+                                .unwrap_or_default();
+                            let wanted = match &edge.requirement {
+                                Requirement::Any => String::new(),
+                                requirement => format!(" {}", requirement_text(requirement)),
+                            };
                             extra.push(Diagnostic {
                                 severity: Severity::Blocker,
                                 kind: DiagnosticKind::Incompatible,
                                 project: candidate.slug.clone(),
                                 required_by: chain.clone(),
                                 message: format!(
-                                    "{} declares incompatibility with {}, and both are selected",
-                                    candidate.slug, other
+                                    "{} declares incompatibility with {other}{wanted}, and {other} {other_version} is selected",
+                                    candidate.slug
                                 ),
                                 fix: Some("remove one of them".to_string()),
                             });
@@ -857,8 +905,8 @@ impl<'a> Solver<'a> {
 
     fn lock_entry(&self, candidate: &Candidate) -> LockedMod {
         let mut seen = HashSet::new();
-        let dependencies = candidate
-            .dependencies
+        let dependencies = self
+            .edges_of(candidate)
             .iter()
             .filter(|e| e.kind == EdgeKind::Required)
             .map(|e| self.canonical(&e.project))
@@ -958,6 +1006,19 @@ mod tests {
         edge(project, EdgeKind::Required, Requirement::Any)
     }
 
+    /// An edge the bytes declare: a module's own predicate, in its own dialect.
+    fn module_edge(project: &str, kind: EdgeKind, range: &str, dialect: Dialect) -> Edge {
+        Edge {
+            project: project.to_string(),
+            kind,
+            requirement: Requirement::Module {
+                range: range.to_string(),
+                dialect,
+            },
+            provenance: Provenance::Jar,
+        }
+    }
+
     fn declared(slug: &str) -> Declared {
         Declared {
             project: slug.to_string(),
@@ -971,6 +1032,8 @@ mod tests {
     struct Index {
         map: BTreeMap<String, Vec<Candidate>>,
         alias: BTreeMap<String, String>,
+        /// Jar facts by SHA-1, as the real index supplies them.
+        jar: BTreeMap<String, Vec<Edge>>,
     }
 
     impl Index {
@@ -982,6 +1045,11 @@ mod tests {
                 self.alias.insert(c.project.clone(), slug.to_string());
             }
             self.map.insert(slug.to_string(), versions);
+            self
+        }
+
+        fn with_jar_edges(mut self, sha1: &str, edges: Vec<Edge>) -> Self {
+            self.jar.insert(sha1.to_string(), edges);
             self
         }
     }
@@ -1000,6 +1068,10 @@ mod tests {
                 },
                 None => Known::Unindexed,
             }
+        }
+
+        fn jar_edges(&self, sha1: &str) -> Vec<Edge> {
+            self.jar.get(sha1).cloned().unwrap_or_default()
         }
     }
 
@@ -1246,6 +1318,95 @@ mod tests {
             "{}",
             diag.message
         );
+    }
+
+    // ---- the bytes refine the registry ------------------------------------------------------
+
+    #[test]
+    fn a_jar_dependency_the_registry_never_mentioned_is_pulled_in() {
+        // Most Modrinth mods declare nothing at all; their jar does.
+        let index = Index::default()
+            .with("iris", vec![release("iris", "1.8.8", "2026-01-01")])
+            .with(
+                "fabric-api",
+                vec![release("fabric-api", "0.116", "2026-01-01")],
+            )
+            .with_jar_edges(
+                "iris-1.8.8-sha1",
+                vec![required(&project_id("fabric-api"))],
+            );
+
+        let res = resolve(&target(), &[declared("iris")], &lock_with(&[]), &index).unwrap();
+
+        assert!(
+            selected(&res, "fabric-api").is_some(),
+            "the jar's edge is followed like any other required dependency"
+        );
+        assert!(
+            selected(&res, "iris")
+                .unwrap()
+                .dependencies
+                .contains(&"fabric-api".to_string()),
+            "and recorded in the lock"
+        );
+    }
+
+    #[test]
+    fn a_jar_range_replaces_the_registrys_coarse_requirement() {
+        // The registry says "iris requires sodium"; sodium's jar says "iris >=0.6.0 required".
+        let mut parent = release("iris", "1.8.8", "2026-01-01");
+        parent.dependencies.push(required(&project_id("sodium")));
+        let index = Index::default()
+            .with("iris", vec![parent])
+            .with("sodium", vec![release("sodium", "0.5.0", "2026-01-01")])
+            .with_jar_edges(
+                "iris-1.8.8-sha1",
+                vec![module_edge(
+                    &project_id("sodium"),
+                    EdgeKind::Required,
+                    ">=0.6.0",
+                    Dialect::Fabric,
+                )],
+            );
+
+        let res = resolve(&target(), &[declared("iris")], &lock_with(&[]), &index).unwrap();
+
+        let diag = find(&res, DiagnosticKind::VersionRequirementViolated);
+        assert!(diag.message.contains(">=0.6.0"), "{}", diag.message);
+    }
+
+    #[test]
+    fn an_incompatible_edge_only_fires_inside_its_range() {
+        // sodium breaks iris <1.8.13: 1.8.8 is inside that range, 1.9.0 is not.
+        let breaks = module_edge(
+            &project_id("iris"),
+            EdgeKind::Incompatible,
+            "<1.8.13",
+            Dialect::Fabric,
+        );
+        let inside = vec![release("iris", "1.8.8", "2026-01-01")];
+        let outside = vec![release("iris", "1.9.0", "2026-06-01")];
+
+        assert_eq!(
+            evaluate(&breaks, &inside, &Index::default()),
+            Truth::Violated,
+            "a matching version is the conflict"
+        );
+        assert_eq!(
+            evaluate(&breaks, &outside, &Index::default()),
+            Truth::Satisfied,
+            "a version outside the range is fine, unlike a range-less registry edge"
+        );
+    }
+
+    #[test]
+    fn a_module_requirement_is_evaluated_in_its_own_dialect() {
+        let strict = module_edge("sodium-proj", EdgeKind::Required, ">=0.6.0", Dialect::Fabric);
+        let old = vec![release("sodium", "0.5.0", "2026-01-01")];
+        let new = vec![release("sodium", "0.7.0", "2026-02-01")];
+
+        assert_eq!(evaluate(&strict, &old, &Index::default()), Truth::Violated);
+        assert_eq!(evaluate(&strict, &new, &Index::default()), Truth::Satisfied);
     }
 
     // ---- dependency closure opt-out -------------------------------------------------------

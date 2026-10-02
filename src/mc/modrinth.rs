@@ -243,45 +243,13 @@ fn join_unique(items: impl Iterator<Item = String>, cap: usize) -> String {
     }
 }
 
+/// Prefix matching for `mcv.toml` declarations and registry hints.
+///
+/// The algebra itself lives in [`crate::mc::verreq`], so the resolver, the jar reader and this
+/// keep answering the same way; the name is the one the registry code has always used.
 pub fn range_matches(version_number: &str, range: &str) -> bool {
-    let range = range.trim();
-    if range == "*" || range.is_empty() {
-        return true;
-    }
-    let clean_range = range
-        .strip_prefix('v')
-        .or_else(|| range.strip_prefix('V'))
-        .unwrap_or(range);
-
-    // 1. 直接匹配
-    if version_number.starts_with(range) || version_number.starts_with(clean_range) {
-        return true;
-    }
-    let clean_vn = version_number
-        .strip_prefix('v')
-        .or_else(|| version_number.strip_prefix('V'))
-        .unwrap_or(version_number);
-    if clean_vn.starts_with(range) || clean_vn.starts_with(clean_range) {
-        return true;
-    }
-
-    // 2. 按常见分隔符切分 tokens 匹配各语义段
-    // 例如: "mc1.21.1-0.8.13-fabric" -> ["mc1.21.1", "0.8.13", "fabric"]
-    // "fabric-1.21.1-26.5.0" -> ["fabric", "1.21.1", "26.5.0"]
-    // "0.116.17+1.21.1" -> ["0.116.17", "1.21.1"]
-    for token in version_number.split(['-', '+', '_']) {
-        let t = token.trim();
-        let clean_t = t
-            .strip_prefix('v')
-            .or_else(|| t.strip_prefix('V'))
-            .unwrap_or(t);
-        let clean_t = clean_t.strip_prefix("mc").unwrap_or(clean_t);
-        if clean_t.starts_with(clean_range) || clean_t.starts_with(range) {
-            return true;
-        }
-    }
-
-    false
+    crate::mc::verreq::satisfies(crate::mc::verreq::Dialect::Prefix, range, version_number)
+        == crate::mc::verreq::Truth::Satisfied
 }
 
 pub async fn search_mods(

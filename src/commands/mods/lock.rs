@@ -103,7 +103,8 @@ pub async fn plan_for(
         .collect();
 
     let cache = MetadataCache::new();
-    let resolution = index::solve(&dl, &cache, target, &declared, lock).await?;
+    let installed = index::installed_facts(dir, lock);
+    let resolution = index::solve(&dl, &cache, target, &declared, lock, installed).await?;
     Ok(TargetPlan::new(
         lock,
         resolution,

@@ -507,7 +507,11 @@ fn derivation(diag: &Diagnostic) -> String {
                 steps.push(format!("{parent} requires {name}"));
                 parent = name.clone();
             }
-            steps.push(format!("{parent} requires {}", diag.project));
+            // A finding about the declaring project itself (a negative edge) must not read as a
+            // self-dependency: its message already names what it conflicts with.
+            if parent != diag.project {
+                steps.push(format!("{parent} requires {}", diag.project));
+            }
         }
     }
     steps.push(diag.message.clone());
@@ -690,6 +694,29 @@ mod tests {
             !superseded.contains(&"mods/kept.jar".to_string()),
             "a file the new lock still owns is not superseded: {superseded:?}"
         );
+    }
+
+    #[test]
+    fn a_finding_about_the_declaring_project_does_not_read_as_a_self_dependency() {
+        // A negative edge is reported against the project that declares it, with itself as the last
+        // step of the chain: "sodium requires sodium" would be nonsense.
+        let diag = Diagnostic {
+            severity: Severity::Blocker,
+            kind: DiagnosticKind::Incompatible,
+            project: "sodium".to_string(),
+            required_by: vec!["sodium".to_string()],
+            message: "sodium declares incompatibility with iris, and both are selected".to_string(),
+            fix: None,
+        };
+
+        let sentence = derivation(&diag);
+
+        assert!(!sentence.contains("sodium requires sodium"), "{sentence}");
+        assert!(
+            sentence.contains("the instance declares sodium"),
+            "{sentence}"
+        );
+        assert!(sentence.contains("incompatibility with iris"), "{sentence}");
     }
 
     #[test]

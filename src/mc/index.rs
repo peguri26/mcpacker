@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::core::lock::Lock;
 use crate::core::paths;
+use crate::mc::jarfacts::{self, JarFacts};
 use crate::mc::modrinth::{self, Project, Version};
 use crate::mc::resolve::{
     Candidate, CandidateIndex, Channel, Declared, DiagnosticKind, Edge, EdgeKind, Environment,
@@ -152,12 +153,47 @@ fn edges(dependencies: &[modrinth::Dependency]) -> Vec<Edge> {
         .collect()
 }
 
+/// A jar we have bytes for: what it declares, and which project it belongs to.
+#[derive(Debug, Clone)]
+pub struct InstalledArtifact {
+    pub sha1: String,
+    /// The Modrinth project id the entry was locked from (empty for a local file).
+    pub project: String,
+    pub slug: String,
+    pub facts: JarFacts,
+}
+
+/// Read what an instance's installed jars declare, so a resolution can refine itself.
+///
+/// Missing files and unreadable jars contribute nothing: this only ever adds facts.
+pub fn installed_facts(dir: &std::path::Path, lock: &Lock) -> Vec<InstalledArtifact> {
+    lock.mods
+        .iter()
+        .filter(|m| m.path == "mods")
+        .filter_map(|m| {
+            let path = dir.join(&m.path).join(&m.filename);
+            if !path.exists() {
+                return None;
+            }
+            let facts = jarfacts::read_cached(&m.sha1, &path).ok()?;
+            Some(InstalledArtifact {
+                sha1: m.sha1.clone(),
+                project: m.project_id.clone(),
+                slug: m.slug.clone(),
+                facts,
+            })
+        })
+        .collect()
+}
+
 /// An in-memory snapshot of the projects looked at so far.
 #[derive(Default, Clone)]
 pub struct RegistryIndex {
     projects: HashMap<String, CachedProject>,
     /// Project id and slug both resolve to the canonical slug.
     aliases: HashMap<String, String>,
+    /// Facts for artifacts we have bytes for, keyed by SHA-1.
+    installed: HashMap<String, InstalledArtifact>,
 }
 
 impl RegistryIndex {
@@ -168,6 +204,45 @@ impl RegistryIndex {
             .insert(entry.project_id.clone(), entry.slug.clone());
         self.projects.insert(entry.slug.clone(), entry);
     }
+
+    pub fn insert_installed(&mut self, artifact: InstalledArtifact) {
+        self.installed.insert(artifact.sha1.clone(), artifact);
+    }
+
+    /// Which project answers a module id, and whether comparing against that project's version is
+    /// meaningful at all.
+    ///
+    /// The bytes we own are authoritative — a jar that provides an id knows its own project — and
+    /// the registry is the fallback, by slug, for ids we have never met in a jar.
+    fn provider_of(&self, id: &str) -> Option<Provider> {
+        for found in self.installed.values() {
+            if let Some(entry) = found.facts.provider(id) {
+                return Some(Provider {
+                    project: match found.project.is_empty() {
+                        true => found.slug.clone(),
+                        false => found.project.clone(),
+                    },
+                    // A project's version is the module's version only when the module *is* the
+                    // jar's own top-level mod, not one it bundles (Fabric API's modules).
+                    own_id: !entry.bundled && entry.id == id,
+                });
+            }
+        }
+        self.projects
+            .values()
+            .find(|entry| entry.slug == id)
+            .map(|entry| Provider {
+                project: entry.project_id.clone(),
+                own_id: true,
+            })
+    }
+}
+
+/// A project that answers a module id.
+struct Provider {
+    project: String,
+    /// True when the version to compare a requirement against is this project's own version.
+    own_id: bool,
 }
 
 impl CandidateIndex for RegistryIndex {
@@ -184,6 +259,57 @@ impl CandidateIndex for RegistryIndex {
             },
             None => Known::Unindexed,
         }
+    }
+
+    /// What this artifact's own metadata declares, in the resolver's vocabulary.
+    fn jar_edges(&self, sha1: &str) -> Vec<Edge> {
+        let Some(artifact) = self.installed.get(sha1) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        // Bundled modules are internal: their dependencies are siblings inside the same jar.
+        for entry in artifact.facts.mods.iter().filter(|m| !m.bundled) {
+            for dep in &entry.deps {
+                if jarfacts::is_platform_id(&dep.id) {
+                    continue;
+                }
+                let provider = self.provider_of(&dep.id);
+                let project = match &provider {
+                    Some(found) => found.project.clone(),
+                    None => dep.id.clone(),
+                };
+                // A mod "depending" on something it provides itself is not an edge.
+                if !project.is_empty()
+                    && (project == artifact.project || project == artifact.slug)
+                {
+                    continue;
+                }
+                // A range can only be judged against the version of the module that declares it.
+                // When the provider is a bundle or a mere `provides` shim, the two numbers are
+                // unrelated and presence is all we can ask for; when the provider is unknown, the
+                // id is normally the project itself, and the resolver reports `Unknown` rather
+                // than a violation if it cannot match it.
+                let requirement = match (&dep.range, &provider) {
+                    (Some(range), Some(found)) if !found.own_id => Requirement::Any,
+                    (Some(range), _) => Requirement::Module {
+                        range: range.clone(),
+                        dialect: dep.dialect,
+                    },
+                    (None, _) => Requirement::Any,
+                };
+                out.push(Edge {
+                    project,
+                    kind: match dep.kind {
+                        jarfacts::DepKind::Required => EdgeKind::Required,
+                        jarfacts::DepKind::Optional => EdgeKind::Optional,
+                        jarfacts::DepKind::Breaks => EdgeKind::Incompatible,
+                    },
+                    requirement,
+                    provenance: Provenance::Jar,
+                });
+            }
+        }
+        out
     }
 }
 
@@ -287,8 +413,12 @@ pub async fn solve(
     target: &Target,
     declared: &[Declared],
     current: &Lock,
+    installed: Vec<InstalledArtifact>,
 ) -> Result<Resolution> {
     let mut index = RegistryIndex::default();
+    for artifact in installed {
+        index.insert_installed(artifact);
+    }
     let mut resolution = resolve(target, declared, current, &index)?;
     // A project that failed to fetch is not retried every round: the answer will not change, and
     // the diagnostic already says the index cannot read it.
@@ -347,8 +477,9 @@ pub fn unresolved_projects(resolution: &Resolution, index: &dyn CandidateIndex) 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mc::jarfacts::{DepKind, JarFacts, Loader, ModEntry};
     use crate::mc::modrinth::{Dependency, VersionFile};
-    use crate::mc::resolve::Severity;
+    use crate::mc::resolve::{Dialect, Severity};
     use std::collections::BTreeMap;
 
     fn project() -> Project {
@@ -515,6 +646,122 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn jar_edges_translate_and_skip_what_is_not_a_mod() {
+        let mut index = RegistryIndex::default();
+        index.insert(CachedProject::from_parts(
+            &project(),
+            vec![version("0.6", "release", "")],
+        ));
+        let mut facts = JarFacts::default();
+        facts.mods.push(mod_entry(
+            "sodium",
+            false,
+            vec![
+                dep("fabric-api", DepKind::Required, Some(">=0.100")),
+                dep("minecraft", DepKind::Required, None),
+                dep("optifabric", DepKind::Breaks, None),
+                dep("some-library", DepKind::Optional, None),
+            ],
+        ));
+        // A bundled module's dependencies are internal to the jar that ships it.
+        facts.mods.push(mod_entry(
+            "fabric-renderer-api-v1",
+            true,
+            vec![dep("sodium", DepKind::Required, None)],
+        ));
+        index.insert_installed(InstalledArtifact {
+            sha1: "abc".to_string(),
+            project: "AANobbMI".to_string(),
+            slug: "sodium".to_string(),
+            facts,
+        });
+
+        let edges = index.jar_edges("abc");
+
+        assert_eq!(edges.len(), 3, "{edges:?}");
+        assert!(edges.iter().all(|e| e.provenance == Provenance::Jar));
+        assert!(
+            !edges.iter().any(|e| e.project == "minecraft"),
+            "the game is installed by mcv, not a mod edge: {edges:?}"
+        );
+        assert!(
+            !edges.iter().any(|e| e.project == "fabric-renderer-api-v1"),
+            "a bundled module's deps are internal: {edges:?}"
+        );
+        let fabric_api = edges
+            .iter()
+            .find(|e| e.project == "fabric-api")
+            .expect("the real dependency");
+        assert_eq!(fabric_api.kind, EdgeKind::Required);
+        assert_eq!(
+            fabric_api.requirement,
+            Requirement::Module {
+                range: ">=0.100".to_string(),
+                dialect: Dialect::Fabric,
+            }
+        );
+        assert!(
+            edges
+                .iter()
+                .any(|e| e.kind == EdgeKind::Incompatible && e.project == "optifabric"),
+            "breaks becomes a negative edge: {edges:?}"
+        );
+    }
+
+    #[test]
+    fn a_provided_id_resolves_to_the_project_that_provides_it() {
+        let mut index = RegistryIndex::default();
+        let mut provider = JarFacts::default();
+        provider.mods.push(mod_entry("sodium", false, Vec::new()));
+        provider.mods[0].provides = vec!["indium".to_string()];
+        index.insert_installed(InstalledArtifact {
+            sha1: "provider".to_string(),
+            project: "AANobbMI".to_string(),
+            slug: "sodium".to_string(),
+            facts: provider,
+        });
+        let mut consumer = JarFacts::default();
+        consumer
+            .mods
+            .push(mod_entry("iris", false, vec![dep("indium", DepKind::Required, None)]));
+        index.insert_installed(InstalledArtifact {
+            sha1: "consumer".to_string(),
+            project: "YL57xq9U".to_string(),
+            slug: "iris".to_string(),
+            facts: consumer,
+        });
+
+        let edges = index.jar_edges("consumer");
+
+        assert_eq!(
+            edges[0].project, "AANobbMI",
+            "the id maps to the project whose facts provide it, not to the id string"
+        );
+    }
+
+    fn mod_entry(id: &str, bundled: bool, deps: Vec<crate::mc::jarfacts::Dep>) -> ModEntry {
+        ModEntry {
+            id: id.to_string(),
+            version: Some("1.0".to_string()),
+            provides: Vec::new(),
+            deps,
+            environment: Environment::ClientAndServer,
+            loader: Loader::Fabric,
+            bundled,
+        }
+    }
+
+    fn dep(id: &str, kind: DepKind, range: Option<&str>) -> crate::mc::jarfacts::Dep {
+        crate::mc::jarfacts::Dep {
+            id: id.to_string(),
+            kind,
+            range: range.map(str::to_string),
+            dialect: Dialect::Fabric,
+            side: None,
+        }
     }
 
     // The tri-state promise, kept honest at the index boundary: a project we cannot read must not

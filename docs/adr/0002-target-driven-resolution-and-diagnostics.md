@@ -44,7 +44,11 @@ output as a plan plus a diagnostic report, mirroring the `SyncPlan` split from A
    left out of `mods` and the resolution is marked incomplete.
 5. **Facts carry provenance.** `Registry` (what the platform declares), `Jar` (what the real bytes
    declare) and `Curated` (known-bad combinations that no metadata can express). Constraints from
-   the registry are coarser than from jars, and neither can see mixin/runtime conflicts.
+   the registry are coarser than from jars, and neither can see mixin/runtime conflicts. Where both
+   speak about the same dependency and kind the jar wins, because it names the range it needs; a
+   dependency on a module that another jar *bundles* is checked by presence only, since the module's
+   version and its bundle's version are unrelated numbers. Facts exist only for jars already
+   downloaded, so they refine a resolution instead of driving it.
 6. **Index is layered fuel, not the engine**: registry snapshot (cached, with a digest recorded in
    the lock) → jar facts keyed by SHA-1 (derived locally from content-addressed bytes) → identity
    (Modrinth sha1/sha512 and CurseForge murmur2 fingerprints map any local jar to a project) →

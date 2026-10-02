@@ -90,7 +90,8 @@ pub async fn run(target: String, r#type: Option<&str>, no_deps: bool, no_save: b
         })
         .collect();
 
-    let resolution = index::solve(&dl, &cache, &target_spec, &declared, &lock).await?;
+    let installed = index::installed_facts(&dir, &lock);
+    let resolution = index::solve(&dl, &cache, &target_spec, &declared, &lock, installed).await?;
     let mut plan = crate::mc::plan::TargetPlan::new(
         &lock,
         resolution,

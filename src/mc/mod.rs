@@ -10,4 +10,5 @@ pub mod neoforge;
 pub mod plan;
 pub mod resolve;
 pub mod rules;
+pub mod verreq;
 pub mod version;
