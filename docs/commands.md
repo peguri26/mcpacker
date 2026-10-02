@@ -180,6 +180,7 @@ Behavior:
 - `--force`: write the resolvable subset even when blockers remain. Without it, blockers are reported as a `Because …` derivation and `mcv.lock` is left untouched.
 - Entries nothing declares (local files, `--no-save` adds, modpack installs) are carried over, and files the new lock supersedes are recorded so `mcv sync` removes them.
 - For versions whose jar is already on disk, the resolution also reads what those bytes declare: the registry's version-less "requires" becomes the range the mod actually asks for, and dependencies the registry was never told about are followed. A dependency the jar declares on a module bundled inside another jar is checked by presence, because its version and the bundle's version are unrelated numbers.
+- When a set of choices has blockers, it backtracks: the mod that *declared* the unsatisfied requirement is moved to its next-best candidate, up to four times per run, and the skipped versions are reported ("did not use sodium 0.8.13: sodium declares incompatibility with iris <1.8.13"). Because a fact only exists once a jar has been downloaded, the first lock after a version change can pick a version whose own metadata is still unknown; the next `lock` (after `sync` fetched it) judges it and skips it too — the fact cache is content-addressed, so a version is never forgotten once read.
 
 ---
 

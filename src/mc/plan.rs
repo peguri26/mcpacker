@@ -156,6 +156,7 @@ pub fn kind_name(kind: DiagnosticKind) -> &'static str {
         DiagnosticKind::ClientOnlyDependency => "client-only-dependency",
         DiagnosticKind::Incompatible => "incompatible",
         DiagnosticKind::ProjectNotIndexed => "project-not-indexed",
+        DiagnosticKind::AvoidedConflict => "avoided-conflict",
     }
 }
 
@@ -423,6 +424,17 @@ fn render(
     {
         out.push(ReportLine {
             level: Level::Warning,
+            text: diag.message.clone(),
+        });
+    }
+
+    // Notes explain a choice (a version skipped to avoid a conflict), so they belong in the report.
+    for diag in diagnostics
+        .iter()
+        .filter(|d| d.severity == Severity::Note)
+    {
+        out.push(ReportLine {
+            level: Level::Info,
             text: diag.message.clone(),
         });
     }

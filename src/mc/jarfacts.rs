@@ -231,6 +231,14 @@ pub fn read_cached(sha1: &str, jar: &Path) -> Result<JarFacts> {
     Ok(facts)
 }
 
+/// Facts read earlier for this artifact, even when the instance no longer references it.
+///
+/// A candidate that was linked once and then replaced still has its bytes recorded, which is what
+/// keeps the resolver from oscillating between two versions it has already judged.
+pub fn cached(sha1: &str) -> Option<JarFacts> {
+    cache_load(sha1)
+}
+
 fn default_facts_dir() -> PathBuf {
     paths::mcv_home().join("jarfacts")
 }
@@ -239,7 +247,7 @@ fn cache_load(sha1: &str) -> Option<JarFacts> {
     cache_load_in(&default_facts_dir(), sha1)
 }
 
-fn cache_store(sha1: &str, facts: &JarFacts) -> Result<()> {
+pub(crate) fn cache_store(sha1: &str, facts: &JarFacts) -> Result<()> {
     cache_store_in(&default_facts_dir(), sha1, facts)
 }
 

@@ -226,6 +226,8 @@ pub enum DiagnosticKind {
     Incompatible,
     /// A declared project the index knows nothing about.
     ProjectNotIndexed,
+    /// A version was skipped to avoid a conflict the metadata can prove (a Note, not a problem).
+    AvoidedConflict,
 }
 
 /// A finding about the resolution. Severity, attribution, explanation and fix.
@@ -279,17 +281,134 @@ impl Resolution {
     }
 }
 
+/// How many candidates a resolution may try before giving up on backtracking.
+///
+/// Bounded on purpose: most resolutions never need to backtrack at all (uv's resolver internals
+/// say as much), and an unbounded walk over noisy mod metadata is how a lock command becomes slow
+/// and surprising.
+pub const MAX_ATTEMPTS: usize = 5;
+
+/// Versions earlier attempts already ruled out, and why.
+#[derive(Default, Clone)]
+struct Bans {
+    ruled_out: HashSet<(String, String)>,
+    /// (project, version, the conflict that ruled it out), for the final report.
+    avoided: Vec<(String, String, String)>,
+}
+
+impl Bans {
+    fn is_banned(&self, slug: &str, version_id: &str) -> bool {
+        self.ruled_out
+            .contains(&(slug.to_string(), version_id.to_string()))
+    }
+
+    fn ban(&mut self, slug: &str, version_id: &str, label: &str, reason: &str) {
+        self.ruled_out
+            .insert((slug.to_string(), version_id.to_string()));
+        self.avoided.push((
+            slug.to_string(),
+            label.to_string(),
+            reason.to_string(),
+        ));
+    }
+}
+
+/// What to move on the next attempt.
+struct Backtrack {
+    slug: String,
+    version_id: String,
+    /// The version as a human reads it, for the note the caller sees.
+    label: String,
+    reason: String,
+}
+
+/// Which mod to move backwards, and why.
+///
+/// The culprit is the mod that *declared* the requirement, not the one that failed to satisfy it:
+/// the failing side is already as new as it can be, so the parent is the only thing left with a
+/// choice. `None` means every candidate that could plausibly fix it has been tried.
+fn backtrack(resolution: &Resolution, bans: &Bans) -> Option<Backtrack> {
+    for diag in &resolution.diagnostics {
+        if diag.severity != Severity::Blocker {
+            continue;
+        }
+        let culprit = match diag.kind {
+            DiagnosticKind::MissingRequiredDependency
+            | DiagnosticKind::VersionRequirementViolated
+            | DiagnosticKind::Incompatible => match diag.required_by.last() {
+                Some(parent) => parent.clone(),
+                None => diag.project.clone(),
+            },
+            // Nothing to move: the project has no version for this target at all.
+            _ => continue,
+        };
+        let Some(entry) = resolution.mods.iter().find(|m| m.slug == culprit) else {
+            continue;
+        };
+        if bans.is_banned(&entry.slug, &entry.version_id) {
+            continue;
+        }
+        return Some(Backtrack {
+            slug: entry.slug.clone(),
+            version_id: entry.version_id.clone(),
+            label: match entry.version_number.is_empty() {
+                true => entry.version_id.clone(),
+                false => entry.version_number.clone(),
+            },
+            reason: diag.message.clone(),
+        });
+    }
+    None
+}
+
 /// Resolve `declared` for `target`, carrying over what `current` already satisfies.
 ///
 /// Minimum-change is the default: a locked version that still fits the target and its declared
-/// requirement is kept. Blockers are reported, never silently applied.
+/// requirement is kept. Blockers are reported, never silently applied — but up to
+/// [`MAX_ATTEMPTS`] attempts are made to find a set that avoids them.
 pub fn resolve(
     target: &Target,
     declared: &[Declared],
     current: &Lock,
     index: &dyn CandidateIndex,
 ) -> Result<Resolution> {
-    let mut solver = Solver::new(target, current, index);
+    let mut bans = Bans::default();
+    let mut resolution = attempt(target, declared, current, index, &bans)?;
+
+    for _ in 1..MAX_ATTEMPTS {
+        if resolution.is_complete() {
+            break;
+        }
+        let Some(step) = backtrack(&resolution, &bans) else {
+            break;
+        };
+        bans.ban(&step.slug, &step.version_id, &step.label, &step.reason);
+        resolution = attempt(target, declared, current, index, &bans)?;
+    }
+
+    if resolution.is_complete() {
+        // Say which versions were skipped and why, so an unexpected older pin is explained.
+        for (slug, version, reason) in &bans.avoided {
+            resolution.diagnostics.push(Diagnostic {
+                severity: Severity::Note,
+                kind: DiagnosticKind::AvoidedConflict,
+                project: slug.clone(),
+                required_by: Vec::new(),
+                message: format!("did not use {slug} {version}: {reason}"),
+                fix: None,
+            });
+        }    }
+    Ok(resolution)
+}
+
+fn attempt(
+    target: &Target,
+    declared: &[Declared],
+    current: &Lock,
+    index: &dyn CandidateIndex,
+    bans: &Bans,
+) -> Result<Resolution> {
+    let mut solver = Solver::new(target, current, index, bans);
 
     for dep in declared {
         match solver.take(&dep.project, Some(&dep.requirement), &[], true) {
@@ -543,6 +662,8 @@ struct Solver<'a> {
     target: &'a Target,
     index: &'a dyn CandidateIndex,
     current: &'a Lock,
+    /// Versions an earlier attempt already ruled out.
+    bans: &'a Bans,
     selected: Vec<Candidate>,
     /// Canonical slugs (and project ids) that are selected or already diagnosed.
     handled: HashSet<String>,
@@ -554,11 +675,17 @@ struct Solver<'a> {
 }
 
 impl<'a> Solver<'a> {
-    fn new(target: &'a Target, current: &'a Lock, index: &'a dyn CandidateIndex) -> Self {
+    fn new(
+        target: &'a Target,
+        current: &'a Lock,
+        index: &'a dyn CandidateIndex,
+        bans: &'a Bans,
+    ) -> Self {
         Solver {
             target,
             index,
             current,
+            bans,
             selected: Vec::new(),
             handled: HashSet::new(),
             chains: HashMap::new(),
@@ -706,6 +833,18 @@ impl<'a> Solver<'a> {
             Prerelease::IfNecessary => releases,
         };
 
+        // Backtracking is what rules versions out, and a project whose every version is ruled out
+        // is still selected: the blockers from this attempt are what the caller has to see.
+        let unbanned: Vec<&Candidate> = selectable
+            .iter()
+            .copied()
+            .filter(|c| !self.bans.is_banned(&c.slug, &c.version_id))
+            .collect();
+        let selectable = match unbanned.is_empty() {
+            true => selectable,
+            false => unbanned,
+        };
+
         let chosen = self
             .choose(&selectable, requirement, self.target.prerelease)
             .clone();
@@ -781,13 +920,17 @@ impl<'a> Solver<'a> {
     ///
     /// The bytes win where both speak about the same dependency and kind: a registry edge is a
     /// hint with no version range, while the jar names the range it actually needs. Edges only the
-    /// registry knows are kept, because it may name a project the jar spells differently.
+    /// registry knows are kept, because it may name a project the jar spells differently. An edge
+    /// that points back at the candidate itself is not an edge.
     fn edges_of(&self, candidate: &Candidate) -> Vec<Edge> {
         let jar = self.index.jar_edges(&candidate.sha1);
         if jar.is_empty() {
             return candidate.dependencies.clone();
         }
-        let mut merged = jar;
+        let mut merged: Vec<Edge> = jar
+            .into_iter()
+            .filter(|edge| edge.project != candidate.project && edge.project != candidate.slug)
+            .collect();
         for edge in &candidate.dependencies {
             let declared = merged
                 .iter()
@@ -1397,6 +1540,168 @@ mod tests {
             Truth::Satisfied,
             "a version outside the range is fine, unlike a range-less registry edge"
         );
+    }
+
+    // ---- bounded backtracking --------------------------------------------------------------
+
+    #[test]
+    fn backtracking_picks_an_older_version_to_avoid_a_conflict() {
+        // sodium 0.9 breaks iris; 0.7 does not. The registry cannot see either fact, the jars can.
+        let breaks = module_edge(
+            &project_id("iris"),
+            EdgeKind::Incompatible,
+            "<1.8.13",
+            Dialect::Fabric,
+        );
+        let index = Index::default()
+            .with(
+                "sodium",
+                vec![
+                    release("sodium", "0.9", "2026-03-01"),
+                    release("sodium", "0.7", "2026-01-01"),
+                ],
+            )
+            .with("iris", vec![release("iris", "1.8.8", "2026-01-01")])
+            .with_jar_edges("sodium-0.9-sha1", vec![breaks]);
+
+        let res = resolve(
+            &target(),
+            &[declared("sodium"), declared("iris")],
+            &lock_with(&[]),
+            &index,
+        )
+        .unwrap();
+
+        assert_eq!(
+            selected(&res, "sodium").map(|m| m.version_id.as_str()),
+            Some("sodium-0.7"),
+            "the newest version was skipped because its own metadata rules it out"
+        );
+        assert!(res.is_complete());
+        let note = find(&res, DiagnosticKind::AvoidedConflict);
+        assert_eq!(note.severity, Severity::Note);
+        assert!(note.message.contains("sodium 0.9"), "{}", note.message);    }
+
+    #[test]
+    fn backtracking_moves_the_parent_when_a_dependency_cannot_be_met() {
+        // mod-a 2.0 needs a library that has no version for this target; mod-a 1.0 needs nothing.
+        let mut new = release("mod-a", "2.0", "2026-02-01");
+        new.dependencies.push(required(&project_id("lib-x")));
+        let index = Index::default()
+            .with("mod-a", vec![new, release("mod-a", "1.0", "2026-01-01")])
+            .with("lib-x", Vec::new());
+
+        let res = resolve(&target(), &[declared("mod-a")], &lock_with(&[]), &index).unwrap();
+
+        assert_eq!(
+            selected(&res, "mod-a").map(|m| m.version_id.as_str()),
+            Some("mod-a-1.0")
+        );
+        assert!(res.is_complete());
+        assert!(
+            !kinds(&res).contains(&DiagnosticKind::MissingRequiredDependency),
+            "the superseded version's problem is gone with it: {:?}",
+            res.diagnostics
+        );
+    }
+
+    #[test]
+    fn a_version_the_lock_pinned_is_moved_when_it_cannot_be_met() {
+        // Minimum change keeps 2.0 until backtracking proves it cannot work.
+        let mut new = release("mod-a", "2.0", "2026-02-01");
+        new.dependencies.push(required(&project_id("lib-x")));
+        let index = Index::default()
+            .with("mod-a", vec![new, release("mod-a", "1.0", "2026-01-01")])
+            .with("lib-x", Vec::new());
+
+        let res = resolve(
+            &target(),
+            &[declared("mod-a")],
+            &lock_with(&[("mod-a", "mod-a-2.0")]),
+            &index,
+        )
+        .unwrap();
+
+        assert_eq!(
+            selected(&res, "mod-a").map(|m| m.version_id.as_str()),
+            Some("mod-a-1.0")
+        );
+        assert!(
+            matches!(res.changes.as_slice(), [Change::Downgraded { .. }]),
+            "moving back to an older version is a downgrade: {:?}",
+            res.changes
+        );
+    }
+
+    #[test]
+    fn backtracking_stops_at_the_bound_instead_of_searching_forever() {
+        // Every sodium version breaks iris, so no attempt can succeed.
+        let breaks = || {
+            vec![module_edge(
+                &project_id("iris"),
+                EdgeKind::Incompatible,
+                "<1.8.13",
+                Dialect::Fabric,
+            )]
+        };
+        let index = Index::default()
+            .with(
+                "sodium",
+                vec![
+                    release("sodium", "0.9", "2026-03-01"),
+                    release("sodium", "0.8", "2026-02-01"),
+                    release("sodium", "0.7", "2026-01-01"),
+                ],
+            )
+            .with("iris", vec![release("iris", "1.8.8", "2026-01-01")])
+            .with_jar_edges("sodium-0.9-sha1", breaks())
+            .with_jar_edges("sodium-0.8-sha1", breaks())
+            .with_jar_edges("sodium-0.7-sha1", breaks());
+
+        let res = resolve(
+            &target(),
+            &[declared("sodium"), declared("iris")],
+            &lock_with(&[]),
+            &index,
+        )
+        .unwrap();
+
+        assert!(!res.is_complete(), "no version avoids the conflict");
+        assert!(find(&res, DiagnosticKind::Incompatible).severity == Severity::Blocker);
+        assert!(
+            !kinds(&res).contains(&DiagnosticKind::AvoidedConflict),
+            "nothing was avoided, so nothing is claimed"
+        );
+    }
+
+    #[test]
+    fn an_edge_pointing_back_at_the_candidate_is_not_a_dependency() {
+        // A mod "requiring" itself (by id or by provide) must not become a self-dependency.
+        let index = Index::default()
+            .with("sodium", vec![release("sodium", "0.6", "2026-01-01")])
+            .with_jar_edges(
+                "sodium-0.6-sha1",
+                vec![required(&project_id("sodium")), required("sodium")],
+            );
+
+        let res = resolve(&target(), &[declared("sodium")], &lock_with(&[]), &index).unwrap();
+
+        assert!(res.is_complete());
+        assert!(
+            selected(&res, "sodium").unwrap().dependencies.is_empty(),
+            "self-edges are dropped: {:?}",
+            res.diagnostics
+        );
+    }
+
+    #[test]
+    fn a_clean_resolution_is_not_reported_as_having_avoided_anything() {
+        let index = Index::default().with("sodium", vec![release("sodium", "0.6", "2026-01-01")]);
+
+        let res = resolve(&target(), &[declared("sodium")], &lock_with(&[]), &index).unwrap();
+
+        assert!(res.is_complete());
+        assert!(res.diagnostics.is_empty(), "{:?}", res.diagnostics);
     }
 
     #[test]

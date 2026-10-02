@@ -261,14 +261,24 @@ impl CandidateIndex for RegistryIndex {
         }
     }
 
-    /// What this artifact's own metadata declares, in the resolver's vocabulary.
+    /// What a jar's own metadata declares, in the resolver's vocabulary.
+    ///
+    /// The facts come from the instance's installed jars when it has them, and otherwise from the
+    /// content-addressed fact cache: a candidate whose bytes we have read before is still known,
+    /// even after the lock moved on to another version. Without that, the resolver can ping-pong
+    /// between two versions it has already judged — one of them known only by cache.
     fn jar_edges(&self, sha1: &str) -> Vec<Edge> {
-        let Some(artifact) = self.installed.get(sha1) else {
+        let owned = self.installed.get(sha1).map(|artifact| &artifact.facts);
+        let facts = match owned {
+            Some(facts) => Some(facts.clone()),
+            None => jarfacts::cached(sha1),
+        };
+        let Some(facts) = facts else {
             return Vec::new();
         };
         let mut out = Vec::new();
         // Bundled modules are internal: their dependencies are siblings inside the same jar.
-        for entry in artifact.facts.mods.iter().filter(|m| !m.bundled) {
+        for entry in facts.mods.iter().filter(|m| !m.bundled) {
             for dep in &entry.deps {
                 if jarfacts::is_platform_id(&dep.id) {
                     continue;
@@ -278,12 +288,6 @@ impl CandidateIndex for RegistryIndex {
                     Some(found) => found.project.clone(),
                     None => dep.id.clone(),
                 };
-                // A mod "depending" on something it provides itself is not an edge.
-                if !project.is_empty()
-                    && (project == artifact.project || project == artifact.slug)
-                {
-                    continue;
-                }
                 // A range can only be judged against the version of the module that declares it.
                 // When the provider is a bundle or a mere `provides` shim, the two numbers are
                 // unrelated and presence is all we can ask for; when the provider is unknown, the
@@ -708,6 +712,37 @@ mod tests {
                 .iter()
                 .any(|e| e.kind == EdgeKind::Incompatible && e.project == "optifabric"),
             "breaks becomes a negative edge: {edges:?}"
+        );
+    }
+
+    #[test]
+    fn jar_edges_see_a_candidate_whose_jar_is_only_cached() {
+        // A version whose bytes we read once (and then replaced) must stay judged, or the resolver
+        // oscillates between two versions it has already ruled out.
+        let sha1 = format!("test-cache-{}", crate::util::uuid_v4());
+        let mut facts = JarFacts::default();
+        facts.mods.push(mod_entry(
+            "sodium",
+            false,
+            vec![dep("iris", DepKind::Breaks, Some("<1.8.13"))],
+        ));
+        crate::mc::jarfacts::cache_store(&sha1, &facts).unwrap();
+
+        let mut index = RegistryIndex::default();
+        index.insert(CachedProject::from_parts(
+            &project(),
+            vec![version("0.6", "release", "")],
+        ));
+
+        let edges = index.jar_edges(&sha1);
+
+        assert_eq!(edges.len(), 1, "facts for a cached artifact are still facts");
+        assert_eq!(edges[0].project, "iris");
+        assert_eq!(edges[0].kind, EdgeKind::Incompatible);
+        let _ = std::fs::remove_file(
+            crate::core::paths::mcv_home()
+                .join("jarfacts")
+                .join(format!("{sha1}.json")),
         );
     }
 

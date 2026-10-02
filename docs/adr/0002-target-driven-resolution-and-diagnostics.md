@@ -31,7 +31,12 @@ output as a plan plus a diagnostic report, mirroring the `SyncPlan` split from A
 
 1. **`resolve(target, declared, current, index) -> Resolution` is pure.** No disk, no network.
    Candidate versions come from a `CandidateIndex` trait; the registry cache, the jar-facts layer
-   and the user's current lock are implementations of it. Tests drive it with in-memory fixtures.
+   and the user's current lock are implementations of it. Tests drive it with in-memory fixtures. It
+   makes up to `MAX_ATTEMPTS` attempts: when a set of choices has blockers, the mod that *declared*
+   the unsatisfied requirement is moved to its next-best candidate and the version that failed is
+   ruled out for the rest of the solve, so the resolver can avoid a conflict instead of only
+   reporting it. The bound is deliberate — most resolutions never need to backtrack — and a
+   resolution that succeeds after backtracking carries a `Note` naming the versions it avoided.
 2. **Three-valued logic.** Every edge evaluates to `Satisfied`, `Violated` or `Unknown`. `Unknown`
    (no version metadata for the target project, e.g. an untracked local jar) never counts as
    satisfied; it is reported as a warning rather than silently passing.
