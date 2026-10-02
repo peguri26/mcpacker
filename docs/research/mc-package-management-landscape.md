@@ -175,6 +175,13 @@ CF 官方分页上限（`index + pageSize <= 10,000`）与边界行为、CF 官�
 
 **缺**：`hashes`（无 sha1/md5/murmur2）、`dependencies`、CDN 直链（`url` 只是 CF 文件页）。→ 只能用于“项目是否存在 / 有哪些版本”，**做不了锁文件，也做不了身份解析**。
 
+### 免得 key 的端到端结论（2026-10 实测）
+
+- `mcv add cf:<slug>`：元数据走镜像、jar 从官方 `mediafilez` 主机下载，`mcv.toml` 写入 **引号包裹的限定 key**（`"cf:cupboard" = "*"`），随后 `lock --check` 为 current。
+- `mcv add <手工下载的 CF jar>`：即使该 mod **只有 CurseForge 有**（Modrinth 没有该 sha1），无 key 也能经镜像指纹认出来并标为 `(curseforge)`；版本被钉住、依赖入图。
+- 恢复能力：删掉或损坏某个 CF 文件后 `mcv sync` 能恢复——先用解析期已抓取的 blob（`reused 1 mod file`），缓存不可用时回网络；**坏 blob 不被信任**（由单测覆盖：复制后重新校验哈希，失败则把任务退回网络并删掉坏副本）。
+- 目标变更：`mcv pin 1.21.4 --lock --dry-run` 时 CF 项目如实报告移动（`cupboard 4.2 -> cupboard-fabric-1.21-3.7`、downgrade），并且 **文件名里的 `1.21` 不是兼容范围**——CF 元数据的 `gameVersions` 里确实列了 `1.21.4`，所以按元数据而不是文件名过滤是对的；这里报告的 downgrade 是**按发布日期**算的（1.21.1 的 build 是 2026-09，1.21.4 的是 2025-08），属实情而非误报；dry-run 全程零写入。
+
 ### 对 mcv 的选择（建议）
 
 1. **默认走官方 API**：有 key 时优先——最权威、最新，且下载会计入作者可见的来源统计。
