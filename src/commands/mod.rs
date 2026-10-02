@@ -44,9 +44,48 @@ pub async fn run(cli: Cli) -> Result<()> {
             no_save,
         } => mods::add::run(target, r#type.as_deref(), no_deps, no_save).await,
         Command::Remove { target } => mods::remove::run(&target).await,
-        Command::Lock { update } => mods::lock::run(update.as_deref()).await,
-        Command::Sync => mods::sync::run().await,
-        Command::Update { check, target } => mods::update::run(check, target.as_deref()).await,
+        Command::Lock {
+            check,
+            upgrade,
+            upgrade_package,
+            prerelease,
+            exclude_newer,
+            force,
+        } => {
+            mods::lock::run(&mods::lock::Options {
+                check,
+                upgrade,
+                upgrade_package: upgrade_package.as_deref(),
+                prerelease: &prerelease,
+                exclude_newer: exclude_newer.as_deref(),
+                force,
+                json: cli.json,
+            })
+            .await
+        }
+        Command::Pin {
+            mc,
+            loader,
+            lock,
+            dry_run,
+            prerelease,
+            exclude_newer,
+        } => {
+            mods::pin::run(&mods::pin::Options {
+                mc: &mc,
+                loader: loader.as_deref(),
+                lock,
+                dry_run,
+                prerelease: &prerelease,
+                exclude_newer: exclude_newer.as_deref(),
+                json: cli.json,
+            })
+            .await
+        }
+        Command::Sync { dry_run, locked } => mods::sync::run(dry_run, locked).await,
+        Command::Update { check, target } => {
+            mods::update::run(check, target.as_deref(), cli.json).await
+        }
         Command::Search {
             query,
             limit,

@@ -27,6 +27,21 @@ pub fn java_dir() -> PathBuf {
     mcv_home().join("java")
 }
 
+/// ~/.mcv/index — cached registry metadata (candidate lists).
+///
+/// Separate from `cache/` on purpose: artifacts are content-addressed and never expire, while
+/// registry facts are per-project, mutable upstream, and therefore TTL'd.
+pub fn index_dir() -> PathBuf {
+    mcv_home().join("index")
+}
+
+/// index/<source>/<project>.json — both segments are remote data, so both are sanitised.
+pub fn index_project_path(source: &str, project: &str) -> PathBuf {
+    let source = crate::util::safe_file_name(source).unwrap_or_else(|| "unknown".to_string());
+    let file = crate::util::safe_file_name(project).unwrap_or_else(|| "unknown".to_string());
+    index_dir().join(source).join(format!("{file}.json"))
+}
+
 pub fn versions_dir() -> PathBuf {
     cache_dir().join("versions")
 }
@@ -164,5 +179,12 @@ mod tests {
         let p2 = library_path(rel, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
         assert_ne!(p1, p2);
         assert!(p1.to_string_lossy().contains("aaaaaaaaaaaa"));
+    }
+
+    #[test]
+    fn index_path_cannot_escape_the_index_dir() {
+        let p = index_project_path("modrinth", "../../etc/passwd");
+        assert!(p.starts_with(index_dir()), "{}", p.display());
+        assert!(!p.to_string_lossy().contains(".."));
     }
 }

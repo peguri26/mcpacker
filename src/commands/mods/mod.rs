@@ -1,5 +1,6 @@
 pub mod add;
 pub mod lock;
+pub mod pin;
 pub mod remove;
 pub mod search;
 pub mod sync;

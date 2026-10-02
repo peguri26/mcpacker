@@ -6,7 +6,7 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
 /// Instance declaration file mcv.toml
-#[derive(Serialize, Deserialize, Clone)]
+#[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct Instance {
     pub instance: InstanceSection,
     #[serde(default)]
@@ -18,14 +18,14 @@ pub struct Instance {
     pub modpack: Option<ModpackSection>,
 }
 
-#[derive(Serialize, Deserialize, Clone)]
+#[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct ModpackSection {
     pub source: String,
     pub name: String,
     pub version: String,
 }
 
-#[derive(Serialize, Deserialize, Clone)]
+#[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct InstanceSection {
     pub name: String,
     pub minecraft: String,
@@ -34,7 +34,7 @@ pub struct InstanceSection {
     pub loader_version: Option<String>,
 }
 
-#[derive(Serialize, Deserialize, Clone)]
+#[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct LaunchSection {
     #[serde(default = "default_memory")]
     pub memory: String,

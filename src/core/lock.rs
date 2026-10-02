@@ -9,8 +9,32 @@ use serde::{Deserialize, Serialize};
 pub struct Lock {
     pub version: u32,
     pub minecraft: MinecraftLock,
+    /// How this lock was solved — enough to tell whether it still matches the declaration
+    /// offline (ADR 0002 §7). Absent in locks written before this section existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub solve: Option<SolveLock>,
+    /// `"<path>/<filename>"` entries this lock superseded. `sync` deletes them: without the
+    /// record they would look like untracked local files and be preserved forever (ADR 0001).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub superseded: Vec<String>,
     #[serde(default)]
     pub mods: Vec<LockedMod>,
+}
+
+/// The inputs a resolution was solved for: the target, the channel policy and the source.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct SolveLock {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub loader: String,
+    /// `if-necessary` | `allow` | `disallow`, named after `uv --prerelease`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub prerelease: String,
+    /// Which source answered: `modrinth` today, mirrors later (ADR 0002 §7).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub source: String,
+    /// `--exclude-newer` cutoff this lock was solved with, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exclude_newer: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -26,6 +50,9 @@ pub struct LockedMod {
     pub slug: String,
     pub project_id: String,
     pub version_id: String,
+    /// Version number as published (`0.8.13+1.21.1`), so a requirement can be re-evaluated offline
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub version_number: String,
     pub name: String,
     pub filename: String,
     pub sha1: String,
@@ -48,6 +75,22 @@ fn default_both() -> String {
     "both".to_string()
 }
 
+impl LockedMod {
+    /// Does this entry describe `name`, given either its slug or its project id?
+    ///
+    /// Matching on the slug alone is not enough: a modpack install records `slug = project_id`
+    /// (`AANobbMI`), so the same mod would look like two projects.
+    pub fn names(&self, name: &str) -> bool {
+        (!self.slug.is_empty() && self.slug == name)
+            || (!self.project_id.is_empty() && self.project_id == name)
+    }
+
+    pub fn is_same_project(&self, other: &LockedMod) -> bool {
+        self.names(&other.slug)
+            || (!other.project_id.is_empty() && self.names(&other.project_id))
+    }
+}
+
 pub fn lock_file(dir: &Path) -> std::path::PathBuf {
     dir.join("mcv.lock")
 }
@@ -61,6 +104,8 @@ impl Lock {
                 id: id.to_string(),
                 sha1: sha1.to_string(),
             },
+            solve: None,
+            superseded: Vec::new(),
             mods: Vec::new(),
         }
     }
@@ -100,9 +145,45 @@ impl Lock {
                     id: String::new(),
                     sha1: String::new(),
                 },
+                solve: None,
+                superseded: Vec::new(),
                 mods: Vec::new(),
             });
         }
         Self::load(dir)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(slug: &str, project_id: &str) -> LockedMod {
+        LockedMod {
+            slug: slug.to_string(),
+            project_id: project_id.to_string(),
+            version_id: String::new(),
+            version_number: String::new(),
+            name: String::new(),
+            filename: String::new(),
+            sha1: String::new(),
+            url: String::new(),
+            size: 0,
+            path: "mods".to_string(),
+            declared: false,
+            dependencies: Vec::new(),
+            side: "both".to_string(),
+        }
+    }
+
+    #[test]
+    fn the_same_project_under_two_names_is_recognised() {
+        // A modpack install records `slug = project_id`; `mcv add sodium` records the slug. Both
+        // name one project, and treating them as two is what put two jars in `mods/`.
+        let pack_entry = entry("AANobbMI", "AANobbMI");
+        let canonical = entry("sodium", "AANobbMI");
+
+        assert!(pack_entry.is_same_project(&canonical));
+        assert!(!entry("sodium", "AANobbMI").is_same_project(&entry("lithium", "gvQqBUqZ")));
     }
 }

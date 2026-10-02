@@ -26,6 +26,26 @@ pub enum Command {
         #[arg(long, value_parser = ["none", "fabric", "neoforge"])]
         loader: Option<String>,
     },
+    /// Pin the instance's Minecraft version (and loader), like 'uv python pin'
+    Pin {
+        /// Minecraft version (e.g. 1.21.5, latest-release)
+        mc: String,
+        /// Mod loader
+        #[arg(long, value_parser = ["none", "fabric", "neoforge"])]
+        loader: Option<String>,
+        /// Resolve and update mcv.lock in the same step (like 'uv add')
+        #[arg(long)]
+        lock: bool,
+        /// Report what would change, writing nothing
+        #[arg(long)]
+        dry_run: bool,
+        /// Pre-release policy: if-necessary (default), allow, disallow
+        #[arg(long, value_parser = ["if-necessary", "allow", "disallow"], default_value = "if-necessary")]
+        prerelease: String,
+        /// Hide versions published after this date (YYYY-MM-DD), like 'uv --exclude-newer'
+        #[arg(long, value_name = "YYYY-MM-DD")]
+        exclude_newer: Option<String>,
+    },
     /// Download Minecraft version to global cache
     Install {
         /// Version ID / latest-release / latest-snapshot / range (e.g. 26.x) or modpack path
@@ -72,12 +92,34 @@ pub enum Command {
     },
     /// Resolve dependencies and generate mcv.lock
     Lock {
-        /// Force update resolution for a specific mod
+        /// Check whether mcv.lock still matches mcv.toml (offline), like 'uv lock --check'
         #[arg(long)]
-        update: Option<String>,
+        check: bool,
+        /// Move every mod to the newest version its requirement allows
+        #[arg(long)]
+        upgrade: bool,
+        /// Move a single mod to the newest version its requirement allows
+        #[arg(long, value_name = "SLUG")]
+        upgrade_package: Option<String>,
+        /// Pre-release policy: if-necessary (default), allow, disallow
+        #[arg(long, value_parser = ["if-necessary", "allow", "disallow"], default_value = "if-necessary")]
+        prerelease: String,
+        /// Hide versions published after this date (YYYY-MM-DD), like 'uv --exclude-newer'
+        #[arg(long, value_name = "YYYY-MM-DD")]
+        exclude_newer: Option<String>,
+        /// Write the resolvable subset even when blockers remain
+        #[arg(long)]
+        force: bool,
     },
     /// Sync and complete missing files based on mcv.lock
-    Sync,
+    Sync {
+        /// Report what would change, touching nothing
+        #[arg(long)]
+        dry_run: bool,
+        /// Refuse to run when mcv.lock no longer matches mcv.toml
+        #[arg(long)]
+        locked: bool,
+    },
     /// Display the dependency tree of the instance (like cargo tree)
     Tree {
         /// Invert tree to show what depends on what (inverse dependency tree)

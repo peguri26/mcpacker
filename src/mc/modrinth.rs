@@ -3,7 +3,6 @@ use std::collections::BTreeMap;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
-use crate::core::lock::LockedMod;
 use crate::net::download::Downloader;
 
 const API_BASE: &str = "https://api.modrinth.com/v2";
@@ -49,7 +48,7 @@ pub struct Project {
     pub server_side: String,
 }
 
-#[derive(Deserialize, Clone)]
+#[derive(Debug, Deserialize, Serialize, Clone)]
 pub struct Version {
     pub id: String,
     #[allow(dead_code)]
@@ -63,13 +62,16 @@ pub struct Version {
     #[serde(rename = "game_versions")]
     pub game_versions: Vec<String>,
     pub loaders: Vec<String>,
+    /// Where this version may run: `client_and_server`, `client_only`, `server_only`, …
+    #[serde(default)]
+    pub environment: String,
     pub files: Vec<VersionFile>,
     pub dependencies: Vec<Dependency>,
     #[serde(rename = "date_published")]
     pub date_published: String,
 }
 
-#[derive(Deserialize, Clone)]
+#[derive(Debug, Deserialize, Serialize, Clone)]
 pub struct VersionFile {
     pub url: String,
     pub filename: String,
@@ -79,7 +81,7 @@ pub struct VersionFile {
     pub hashes: BTreeMap<String, String>,
 }
 
-#[derive(Deserialize, Clone)]
+#[derive(Debug, Deserialize, Serialize, Clone)]
 pub struct Dependency {
     #[serde(rename = "project_id")]
     pub project_id: Option<String>,
@@ -89,181 +91,7 @@ pub struct Dependency {
     pub dependency_type: String,
 }
 
-/// 解析结果：一个直接声明 + 若干传递依赖
-pub struct ResolvedMod {
-    pub declared: LockedMod,
-    pub transitive: Vec<LockedMod>,
-}
-
-struct QueueItem {
-    target: String, // slug 或 project_id
-    range: String,
-    exact_version_id: Option<String>,
-}
-
-/// Resolve mod: query project -> filter by loader/game_version -> match range -> recursively resolve required dependencies
-pub async fn resolve(
-    dl: &Downloader,
-    slug: &str,
-    loader: &str,
-    mc_version: &str,
-    version_range: &str,
-) -> Result<ResolvedMod> {
-    let mut visited_projects = std::collections::HashSet::new();
-    let mut transitive = Vec::new();
-    let mut queue = std::collections::VecDeque::from([QueueItem {
-        target: slug.to_string(),
-        range: version_range.to_string(),
-        exact_version_id: None,
-    }]);
-    let mut declared: Option<LockedMod> = None;
-
-    while let Some(item) = queue.pop_front() {
-        if visited_projects.contains(&item.target) {
-            continue;
-        }
-
-        let project = match get_project(dl, &item.target).await {
-            Ok(p) => p,
-            Err(e) => {
-                if declared.is_some() {
-                    crate::util::warn(format!(
-                        "failed to resolve transitive dependency '{}', skipping: {e:#}",
-                        item.target
-                    ));
-                    continue;
-                } else {
-                    return Err(e);
-                }
-            }
-        };
-
-        if visited_projects.contains(&project.id) || visited_projects.contains(&project.slug) {
-            continue;
-        }
-        visited_projects.insert(project.id.clone());
-        visited_projects.insert(project.slug.clone());
-
-        let (version, deps) = if let Some(vid) = item.exact_version_id {
-            let v = get_version_by_id(dl, &vid).await?;
-            let deps = v.dependencies.clone();
-            (v, deps)
-        } else {
-            let versions =
-                get_versions(dl, &project.id, loader, mc_version, &project.project_type).await?;
-            let v = pick_version(
-                &versions,
-                loader,
-                mc_version,
-                &item.range,
-                &project.project_type,
-            )?;
-            let deps = v.dependencies.clone();
-            (v.clone(), deps)
-        };
-
-        let file = version
-            .files
-            .iter()
-            .find(|f| f.primary)
-            .or_else(|| version.files.first())
-            .context("version has no downloadable files")?;
-        let sha1 = file
-            .hashes
-            .get("sha1")
-            .context("file is missing sha1 checksum")?
-            .clone();
-        let mut child_targets = Vec::new();
-        for dep in deps {
-            if dep.dependency_type != "required" {
-                continue;
-            }
-            let Some(dep_project_id) = dep.project_id else {
-                continue;
-            };
-            child_targets.push(dep_project_id.clone());
-            if visited_projects.contains(&dep_project_id) {
-                continue;
-            }
-            queue.push_back(QueueItem {
-                target: dep_project_id,
-                range: "*".to_string(),
-                exact_version_id: dep.version_id,
-            });
-        }
-
-        let side = match (project.client_side.as_str(), project.server_side.as_str()) {
-            ("unsupported", _) => "server",
-            (_, "unsupported") => "client",
-            _ => "both",
-        };
-
-        let locked = LockedMod {
-            slug: project.slug.clone(),
-            project_id: project.id.clone(),
-            version_id: version.id.clone(),
-            name: version.name.clone(),
-            filename: file.filename.clone(),
-            sha1,
-            url: file.url.clone(),
-            size: file.size,
-            path: mod_dir(&project.project_type).to_string(),
-            declared: false,
-            dependencies: child_targets,
-            side: side.to_string(),
-        };
-
-        if declared.is_none() {
-            declared = Some(locked);
-        } else {
-            transitive.push(locked);
-        }
-    }
-
-    // Build project_id -> slug map
-    let mut id_to_slug = std::collections::HashMap::new();
-    if let Some(d) = &declared {
-        id_to_slug.insert(d.project_id.clone(), d.slug.clone());
-        id_to_slug.insert(d.slug.clone(), d.slug.clone());
-    }
-    for t in &transitive {
-        id_to_slug.insert(t.project_id.clone(), t.slug.clone());
-        id_to_slug.insert(t.slug.clone(), t.slug.clone());
-    }
-
-    // Map dependency targets to canonical slugs
-    if let Some(d) = &mut declared {
-        d.dependencies = d
-            .dependencies
-            .iter()
-            .map(|target| id_to_slug.get(target).unwrap_or(target).clone())
-            .collect();
-        d.dependencies.dedup();
-    }
-    for t in &mut transitive {
-        t.dependencies = t
-            .dependencies
-            .iter()
-            .map(|target| id_to_slug.get(target).unwrap_or(target).clone())
-            .collect();
-        t.dependencies.dedup();
-    }
-
-    Ok(ResolvedMod {
-        declared: declared.context("resolution returned empty result")?,
-        transitive,
-    })
-}
-
-async fn get_version_by_id(dl: &Downloader, vid: &str) -> Result<Version> {
-    let url = format!("{API_BASE}/version/{vid}");
-    let text = dl.get_text(&url).await?;
-    let version: Version =
-        serde_json::from_str(&text).with_context(|| format!("获取指定版本失败: {vid}"))?;
-    Ok(version)
-}
-
-async fn get_project(dl: &Downloader, slug_or_id: &str) -> Result<Project> {
+pub(crate) async fn get_project(dl: &Downloader, slug_or_id: &str) -> Result<Project> {
     let url = format!("{API_BASE}/project/{}", urlencode(slug_or_id));
     let text = dl.get_text(&url).await?;
     let p: Project = serde_json::from_str(&text)
@@ -271,15 +99,17 @@ async fn get_project(dl: &Downloader, slug_or_id: &str) -> Result<Project> {
     Ok(p)
 }
 
-async fn get_versions(
+pub(crate) async fn get_versions(
     dl: &Downloader,
     project_id: &str,
     loader: &str,
     mc_version: &str,
     project_type: &str,
 ) -> Result<Vec<Version>> {
-    let mut params = Vec::new();
-    if project_type == "mod" && loader != "none" {
+    // Changelogs dominate a version list and nothing here reads them. An unfiltered call is the
+    // index's business (`mc/index.rs`), so filters are only added when given.
+    let mut params = vec!["include_changelog=false".to_string()];
+    if project_type == "mod" && loader != "none" && !loader.is_empty() {
         params.push(format!("loaders=%5B%22{}%22%5D", urlencode(loader)));
     }
     if !mc_version.is_empty() {
@@ -288,18 +118,15 @@ async fn get_versions(
             urlencode(mc_version)
         ));
     }
-    let query = if params.is_empty() {
-        String::new()
-    } else {
-        format!("?{}", params.join("&"))
-    };
+    let query = format!("?{}", params.join("&"));
     let url = format!("{API_BASE}/project/{project_id}/version{query}");
     let text = dl.get_text(&url).await?;
     let mut versions: Vec<Version> = serde_json::from_str(&text)?;
 
     // 兜底降级：如果带过滤返回空，尝试无过滤全量拉取
-    if versions.is_empty() && !params.is_empty() {
-        let fallback_url = format!("{API_BASE}/project/{project_id}/version");
+    if versions.is_empty() && params.len() > 1 {
+        let fallback_url =
+            format!("{API_BASE}/project/{project_id}/version?include_changelog=false");
         if let Ok(fallback_text) = dl.get_text(&fallback_url).await
             && let Ok(fallback_versions) = serde_json::from_str::<Vec<Version>>(&fallback_text)
         {
@@ -336,11 +163,84 @@ fn pick_version<'a>(
         .find(|v| v.version_type == "release")
         .or_else(|| matched.first())
         .copied();
-    v.with_context(|| {
-        format!(
-            "no matching version found (mc={mc_version}, loader={loader}, range={version_range})"
-        )
-    })
+    v.with_context(|| no_match_reason(versions, loader, mc_version, version_range, project_type))
+}
+
+/// Why nothing matched: name the constraint that actually failed, and what the project does
+/// support, instead of repeating the query back at the user.
+///
+/// The loader and the game version are the two common causes, and they used to collapse into one
+/// line: `mcv add apotheosis` (NeoForge/Forge only) and `mcv add botania` (nothing past 1.20.1)
+/// printed the same "no matching version found".
+fn no_match_reason(
+    versions: &[Version],
+    loader: &str,
+    mc_version: &str,
+    version_range: &str,
+    project_type: &str,
+) -> String {
+    // Only mods are loader-specific (shader/resourcepack loaders are things like `iris`).
+    let loader_matters = project_type == "mod" && loader != "none";
+    let for_loader: Vec<&Version> = versions
+        .iter()
+        .filter(|v| !loader_matters || v.loaders.iter().any(|l| l == loader))
+        .collect();
+
+    if for_loader.is_empty() {
+        let loaders = join_unique(versions.iter().flat_map(|v| v.loaders.iter().cloned()), 6);
+        return format!("no version for loader {loader} (this project ships: {loaders})");
+    }
+
+    let for_mc: Vec<&Version> = for_loader
+        .iter()
+        .copied()
+        .filter(|v| v.game_versions.iter().any(|g| g == mc_version))
+        .collect();
+    if for_mc.is_empty() {
+        // `versions` arrives newest-first, so this lists the most recent support first.
+        let supported = join_unique(
+            for_loader
+                .iter()
+                .flat_map(|v| v.game_versions.iter().cloned()),
+            6,
+        );
+        let on_loader = if loader_matters {
+            format!(" on {loader}")
+        } else {
+            String::new()
+        };
+        return format!(
+            "no version for minecraft {mc_version}{on_loader} (available: {supported})"
+        );
+    }
+
+    let range = version_range.trim();
+    if range != "*" && !range.is_empty() {
+        let numbers = join_unique(for_mc.iter().map(|v| v.version_number.clone()), 6);
+        return format!(
+            "no version matches {range} for minecraft {mc_version} (available: {numbers})"
+        );
+    }
+    format!("no version matches minecraft {mc_version}")
+}
+
+/// Deduplicated, order-preserving, capped join — keeps an error message short and readable.
+fn join_unique(items: impl Iterator<Item = String>, cap: usize) -> String {
+    let mut seen = std::collections::HashSet::new();
+    let mut out: Vec<String> = Vec::new();
+    for item in items {
+        if seen.insert(item.clone()) {
+            out.push(item);
+            if out.len() == cap {
+                break;
+            }
+        }
+    }
+    if out.is_empty() {
+        "none".to_string()
+    } else {
+        out.join(", ")
+    }
 }
 
 pub fn range_matches(version_number: &str, range: &str) -> bool {
@@ -384,31 +284,6 @@ pub fn range_matches(version_number: &str, range: &str) -> bool {
     false
 }
 
-/// Newest version matching a declared range, within the loader/game-version filter.
-///
-/// The range has to be honored: `mcv update --check` used to ask for the newest release
-/// overall, so a mod pinned to `0.5` was reported as outdated forever while `mcv update`
-/// (which does respect the range) kept saying everything was up to date.
-pub async fn latest_matching(
-    dl: &Downloader,
-    slug: &str,
-    loader: &str,
-    mc_version: &str,
-    version_range: &str,
-) -> Result<String> {
-    let project = get_project(dl, slug).await?;
-    let versions = get_versions(dl, &project.id, loader, mc_version, &project.project_type).await?;
-    let v = pick_version(
-        &versions,
-        loader,
-        mc_version,
-        version_range,
-        &project.project_type,
-    )?;
-    Ok(v.id.clone())
-}
-
-/// 搜索 Modrinth 上的 Mod（可按 loader 和 mc_version 过滤）
 pub async fn search_mods(
     dl: &Downloader,
     query: &str,
@@ -479,7 +354,7 @@ pub async fn projects_by_ids(dl: &Downloader, ids: &[String]) -> Result<Vec<Proj
 }
 
 /// Modrinth project_type → 实例内目录
-fn mod_dir(project_type: &str) -> &'static str {
+pub(crate) fn mod_dir(project_type: &str) -> &'static str {
     match project_type {
         "resourcepack" => "resourcepacks",
         "shader" => "shaderpacks",
@@ -518,5 +393,76 @@ mod tests {
         assert!(range_matches("1.11.2", "1.11"));
         assert!(!range_matches("1.11.2", "2.0"));
         assert!(!range_matches("mc1.21.1-0.8.13-fabric", "0.9"));
+    }
+
+    fn ver(number: &str, mc: &[&str], loaders: &[&str], published: &str) -> Version {
+        Version {
+            id: format!("v-{number}"),
+            project_id: "proj".to_string(),
+            name: number.to_string(),
+            version_number: number.to_string(),
+            version_type: "release".to_string(),
+            game_versions: mc.iter().map(|s| s.to_string()).collect(),
+            loaders: loaders.iter().map(|s| s.to_string()).collect(),
+            environment: String::new(),
+            files: Vec::new(),
+            dependencies: Vec::new(),
+            date_published: published.to_string(),
+        }
+    }
+
+    #[test]
+    fn no_match_reason_names_the_failing_loader() {
+        let versions = vec![ver("1.0", &["1.21.1"], &["neoforge", "forge"], "2026-01-01")];
+
+        let msg = no_match_reason(&versions, "fabric", "1.21.1", "*", "mod");
+
+        assert!(msg.contains("no version for loader fabric"), "{msg}");
+        assert!(msg.contains("neoforge"), "{msg}");
+    }
+
+    #[test]
+    fn no_match_reason_names_the_supported_game_versions_newest_first() {
+        let versions = vec![
+            ver("0.9", &["1.20.1"], &["fabric"], "2026-02-01"),
+            ver("0.8", &["1.19.2", "1.20.1"], &["fabric"], "2026-01-01"),
+        ];
+
+        let msg = no_match_reason(&versions, "fabric", "1.21.1", "*", "mod");
+
+        assert!(
+            msg.contains("no version for minecraft 1.21.1 on fabric"),
+            "{msg}"
+        );
+        assert!(
+            msg.find("1.20.1") < msg.find("1.19.2"),
+            "the newest support is listed first: {msg}"
+        );
+    }
+
+    #[test]
+    fn no_match_reason_names_the_available_versions_when_a_range_fails() {
+        let versions = vec![
+            ver("0.9", &["1.21.1"], &["fabric"], "2026-02-01"),
+            ver("0.6", &["1.21.1"], &["fabric"], "2026-01-01"),
+        ];
+
+        let msg = no_match_reason(&versions, "fabric", "1.21.1", "0.5", "mod");
+
+        assert!(msg.contains("no version matches 0.5"), "{msg}");
+        assert!(msg.contains("0.9"), "{msg}");
+    }
+
+    #[test]
+    fn no_match_reason_ignores_the_loader_for_non_mods() {
+        let versions = vec![ver("1.0", &["1.21.1"], &["iris"], "2026-01-01")];
+
+        let msg = no_match_reason(&versions, "fabric", "1.20.1", "*", "shader");
+
+        assert!(msg.contains("no version for minecraft 1.20.1"), "{msg}");
+        assert!(
+            !msg.contains("on fabric"),
+            "a shader's loader field is irrelevant: {msg}"
+        );
     }
 }

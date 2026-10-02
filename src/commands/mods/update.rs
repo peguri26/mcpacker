@@ -6,7 +6,7 @@ use crate::core::lock::Lock;
 use crate::net::download::Downloader;
 
 /// Check or perform updates
-pub async fn run(check: bool, target: Option<&str>) -> Result<()> {
+pub async fn run(check: bool, target: Option<&str>, json: bool) -> Result<()> {
     let dir = std::env::current_dir()?;
     let inst = Instance::load(&dir)?;
     let cfg = Config::load()?;
@@ -32,44 +32,38 @@ pub async fn run(check: bool, target: Option<&str>) -> Result<()> {
     if inst.instance.loader == "none" {
         anyhow::bail!("instance has no mod loader configured, no mods to update");
     }
-    let vanilla = crate::mc::version::ensure_version(&dl, &inst.instance.minecraft, None).await?;
-    let mc_version = vanilla.id.clone();
-    let loader = inst.instance.loader.clone();
 
-    let mut has_update = false;
-    for m in &lock.mods {
-        if !m.declared {
-            continue;
-        }
-        // Respect the range the mod is declared with: otherwise `--check` advertises a
-        // release the update itself would refuse to install.
-        let range = inst
-            .dependencies
-            .get(&m.slug)
-            .map(String::as_str)
-            .unwrap_or("*");
-        let latest =
-            match crate::mc::modrinth::latest_matching(&dl, &m.slug, &loader, &mc_version, range)
-                .await
-            {
-                Ok(v) => v,
-                Err(_) => continue,
-            };
-        if latest != m.version_id {
-            has_update = true;
-            if check {
-                crate::util::info(format!(
-                    "[update available] {}: {} -> {}",
-                    m.name, m.version_id, latest
-                ));
+    // Updating mods *is* `mcv lock --upgrade` plus `mcv sync`: one resolver, uv's name for it.
+    let target = crate::mc::resolve::Target {
+        minecraft: inst.instance.minecraft.clone(),
+        loader: inst.instance.loader.clone(),
+        prerelease: crate::mc::resolve::Prerelease::IfNecessary,
+        exclude_newer: None,
+        upgrade: crate::mc::resolve::Upgrade::All,
+        with_dependencies: true,
+    };
+    let plan = crate::commands::mods::lock::plan_for(&dir, &inst, &lock, &target).await?;
+
+    if check {
+        crate::commands::mods::lock::report(&plan, &target, json);
+        if !json {
+            let moved = plan
+                .changes
+                .iter()
+                .filter(|c| !matches!(c, crate::mc::resolve::Change::Kept(_)))
+                .count();
+            match moved {
+                0 => crate::util::info("all mods are up to date"),
+                // A query, not a gate: `mcv lock --check` is what CI should use for consistency.
+                n => crate::util::info(format!("{n} mod(s) can be updated (run 'mcv update')")),
             }
         }
-    }
-    if check {
-        if !has_update {
-            crate::util::info("all mods are up to date");
-        }
         return Ok(());
+    }
+
+    crate::commands::mods::lock::report(&plan, &target, false);
+    if !plan.complete {
+        anyhow::bail!("mcv.lock was left unchanged");
     }
 
     let bak = dir.join("mcv.lock.bak");
@@ -78,30 +72,27 @@ pub async fn run(check: bool, target: Option<&str>) -> Result<()> {
         crate::util::info("backed up current lockfile to mcv.lock.bak");
     }
 
-    let plan = crate::mc::modsync::ModSync::plan_update(
-        &dl,
-        &dir,
-        &inst,
-        &lock,
-        None,
-        crate::mc::modsync::SideFilter::All,
-    )
-    .await?;
+    crate::commands::mods::lock::write_lock(&dir, &inst, lock, &plan, &target).await?;
 
-    if plan.updated_mods == 0 && plan.to_download.is_empty() {
-        crate::util::info("all mods are up to date");
+    let lock = Lock::load(&dir)?;
+    let sync_plan = crate::mc::modsync::ModSync::plan_sync(
+        &dir,
+        &lock,
+        crate::mc::modsync::SideFilter::All,
+    )?;
+    if sync_plan.to_download.is_empty() && sync_plan.to_delete.is_empty() {
+        crate::util::info("mods updated; the files were already in place");
         return Ok(());
     }
-
-    let report = crate::mc::modsync::ModSync::apply(&dl, &dir, &plan).await?;
+    let report = crate::mc::modsync::ModSync::apply(&dl, &dir, &sync_plan).await?;
     let del_note = if report.deleted > 0 {
         format!(" ({} obsolete files removed)", report.deleted)
     } else {
         String::new()
     };
     crate::util::info(format!(
-        "updated {} mods ({} files downloaded, {} total active mods){del_note}",
-        plan.updated_mods, report.downloaded, report.target_mod_count
+        "updated mods: locked {} total active mods ({} files downloaded){del_note}",
+        report.target_mod_count, report.downloaded
     ));
     Ok(())
 }
@@ -149,9 +140,8 @@ async fn update_modpack(dl: &Downloader, dir: &std::path::Path) -> Result<()> {
 }
 
 async fn update_mc(dl: &Downloader, dir: &std::path::Path, check: bool) -> Result<()> {
-    let mut inst = Instance::load(dir)?;
-    const MANIFEST_URL: &str = "https://piston-meta.mojang.com/mc/game/version_manifest_v2.json";
-    let text = dl.get_text(MANIFEST_URL).await?;
+    let inst = Instance::load(dir)?;
+    let text = dl.get_text(crate::mc::version::MANIFEST_URL).await?;
     let manifest: crate::mc::manifest::VersionManifest =
         serde_json::from_str(&text).context("failed to parse version manifest")?;
     let latest_release = manifest.latest.release.clone();
@@ -166,46 +156,26 @@ async fn update_mc(dl: &Downloader, dir: &std::path::Path, check: bool) -> Resul
 
     if check {
         crate::util::info(format!(
-            "[update available] Minecraft: {current} -> {latest_release}"
+            "[update available] Minecraft: {current} -> {latest_release} (run 'mcv update --target mc')"
         ));
         return Ok(());
     }
 
-    let toml_path = dir.join("mcv.toml");
-    let lock_path = dir.join("mcv.lock");
-    std::fs::copy(&toml_path, dir.join("mcv.toml.bak")).ok();
-    if lock_path.exists() {
-        std::fs::copy(&lock_path, dir.join("mcv.lock.bak")).ok();
-    }
-    crate::util::info("backed up current mcv.toml and mcv.lock to .bak files");
-
     crate::util::info(format!(
         "updating Minecraft version: {current} -> {latest_release}..."
     ));
-    inst.instance.minecraft = latest_release.clone();
-    inst.save(dir)?;
-
-    let vanilla = crate::mc::version::ensure_version(dl, &latest_release, None).await?;
-    crate::util::info(format!("installed Minecraft {}", vanilla.id));
-
-    if inst.instance.loader != "none" && !inst.dependencies.is_empty() {
-        crate::util::info(format!(
-            "re-resolving dependencies against Minecraft {}...",
-            vanilla.id
-        ));
-        if let Err(e) = crate::commands::mods::lock::run(None).await {
-            crate::util::warn(format!(
-                "some mods might not yet be compatible with {latest_release}: {e:#}"
-            ));
-        } else {
-            crate::util::info("dependencies locked successfully for new Minecraft version.");
-        }
-    }
-
-    crate::util::info(format!(
-        "Minecraft successfully updated to {latest_release}."
-    ));
-    Ok(())
+    // Delegate to the pin path: it updates the declaration and refuses to write a lock that still
+    // has blockers, instead of the old "warn and leave a half-updated instance" behaviour.
+    let opts = crate::commands::mods::pin::Options {
+        mc: &latest_release,
+        loader: None,
+        lock: true,
+        dry_run: false,
+        prerelease: "if-necessary",
+        exclude_newer: None,
+        json: false,
+    };
+    crate::commands::mods::pin::run(&opts).await
 }
 
 async fn update_loader(dl: &Downloader, dir: &std::path::Path, check: bool) -> Result<()> {

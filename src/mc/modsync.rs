@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use anyhow::{Result, bail};
+use anyhow::Result;
 
 use crate::core::instance::Instance;
 use crate::core::lock::Lock;
@@ -15,18 +15,6 @@ pub enum SideFilter {
     All,
     /// Dedicated server: only "both" and "server" mods (clean up and skip "client" mods)
     ServerOnly,
-}
-
-/// Do two lock entries describe the same project?
-///
-/// Matching on the slug alone is not enough: a modpack install records `slug = project_id`
-/// (`AANobbMI`), so `mcv add sodium` used to add a second entry for the same mod — two jars in
-/// `mods/` and two entries fighting over one destination path.
-fn same_project(a: &crate::core::lock::LockedMod, b: &crate::core::lock::LockedMod) -> bool {
-    if !a.slug.is_empty() && a.slug == b.slug {
-        return true;
-    }
-    !a.project_id.is_empty() && a.project_id == b.project_id
 }
 
 /// Collapse entries that resolve to the same destination file, keeping the declared one.
@@ -94,13 +82,11 @@ pub struct SyncPlan {
     /// Number of orphaned transitive mods pruned
     pub pruned_orphans: usize,
     /// Number of superseded mod versions replaced
+    #[allow(dead_code)]
     pub updated_mods: usize,
     /// Newly added mods
     #[allow(dead_code)]
     pub added_mods: usize,
-    /// The canonical project slug a `plan_add` resolved to (the user may have passed a project
-    /// id or alias), so callers can record a name that later reachability checks recognise.
-    pub declared_slug: Option<String>,
 }
 
 /// Execution summary returned by ModSync::apply
@@ -148,16 +134,28 @@ impl ModSync {
             }
         }
 
+        // Files a previous resolution superseded: the lock kept the record, so sync removes them.
+        for entry in &lock.superseded {
+            let path = dir.join(entry);
+            if path.exists() {
+                to_delete.push(path);
+            }
+        }
+
+        let mut target_lock = lock.clone();
+        // Cleared here so a successful apply forgets them; a failed apply keeps the record and the
+        // next sync retries.
+        target_lock.superseded.clear();
+
         Ok(SyncPlan {
             to_download,
             unrepairable,
             to_delete,
-            target_lock: lock.clone(),
+            target_lock,
             filtered_client_mods,
             pruned_orphans: 0,
             updated_mods: 0,
             added_mods: 0,
-            declared_slug: None,
         })
     }
 
@@ -276,6 +274,8 @@ impl ModSync {
         let mut target_lock = Lock {
             version: lock.version,
             minecraft: lock.minecraft.clone(),
+            solve: lock.solve.clone(),
+            superseded: lock.superseded.clone(),
             mods: remaining_mods,
         };
         dedupe_destinations(&mut target_lock);
@@ -289,7 +289,6 @@ impl ModSync {
             pruned_orphans,
             updated_mods: 0,
             added_mods: 0,
-            declared_slug: None,
         })
     }
 
@@ -315,207 +314,6 @@ impl ModSync {
             .filter(|m| !reachable.contains(&m.slug))
             .cloned()
             .collect()
-    }
-
-    /// Plan adding a mod: resolves online dependencies via Modrinth, replaces superseded
-    /// versions, deletes old jar files, and builds download jobs.
-    #[allow(clippy::too_many_arguments)]
-    pub async fn plan_add(
-        dl: &Downloader,
-        dir: &Path,
-        inst: &Instance,
-        current_lock: Option<&Lock>,
-        target: &str,
-        type_filter: Option<&str>,
-        version_range: &str,
-        no_deps: bool,
-        side_filter: SideFilter,
-    ) -> Result<SyncPlan> {
-        let vanilla =
-            crate::mc::version::ensure_version(dl, &inst.instance.minecraft, None).await?;
-        let mc_version = vanilla.id;
-
-        let loader = inst.instance.loader.clone();
-        if loader == "none" && type_filter != Some("shader") && type_filter != Some("resourcepack")
-        {
-            bail!(
-                "instance has no mod loader configured (mcv.toml loader). Set 'fabric' or 'neoforge' first."
-            );
-        }
-        let resolve_loader = match type_filter {
-            Some("shader") | Some("resourcepack") => "none",
-            _ => {
-                if loader == "none" {
-                    "none"
-                } else {
-                    loader.as_str()
-                }
-            }
-        };
-
-        crate::util::info(format!(
-            "resolving {target} (mc={mc_version}, loader={resolve_loader})..."
-        ));
-        let resolved =
-            crate::mc::modrinth::resolve(dl, target, resolve_loader, &mc_version, version_range)
-                .await?;
-
-        let mut all = vec![resolved.declared.clone()];
-        if !no_deps {
-            all.extend(resolved.transitive);
-        }
-
-        let mut target_lock = match current_lock {
-            Some(l) => l.clone(),
-            None => Lock::load_or_new(dir)?,
-        };
-
-        let mut to_delete = Vec::new();
-        let mut to_download = Vec::new();
-        let mut updated_mods = 0usize;
-        let mut added_mods = 0usize;
-        let mut filtered_client_mods = 0usize;
-
-        for mut m in all {
-            m.declared =
-                inst.dependencies.contains_key(&m.slug) || m.slug == resolved.declared.slug;
-
-            // Check if superseded version exists in lock (by slug or by project id)
-            if let Some(existing) = target_lock.mods.iter_mut().find(|e| same_project(e, &m)) {
-                if existing.filename != m.filename {
-                    let old_file = dir.join(&existing.path).join(&existing.filename);
-                    if old_file.exists() {
-                        to_delete.push(old_file);
-                    }
-                    updated_mods += 1;
-                }
-                *existing = m.clone();
-            } else {
-                target_lock.mods.push(m.clone());
-                added_mods += 1;
-            }
-
-            let dest = dir.join(&m.path).join(&m.filename);
-            if side_filter == SideFilter::ServerOnly && m.side == "client" {
-                filtered_client_mods += 1;
-                if dest.exists() {
-                    to_delete.push(dest);
-                }
-                continue;
-            }
-
-            if !entry_file_ok(&dest, &m) && !m.url.is_empty() {
-                to_download.push(entry_job(&m, dest));
-            }
-        }
-
-        dedupe_destinations(&mut target_lock);
-        Ok(SyncPlan {
-            to_download,
-            unrepairable: Vec::new(),
-            to_delete,
-            target_lock,
-            filtered_client_mods,
-            pruned_orphans: 0,
-            updated_mods,
-            added_mods,
-            declared_slug: Some(resolved.declared.slug.clone()),
-        })
-    }
-
-    /// Plan upgrading declared mods to their latest versions matching constraints.
-    pub async fn plan_update(
-        dl: &Downloader,
-        dir: &Path,
-        inst: &Instance,
-        current_lock: &Lock,
-        target_slug: Option<&str>,
-        side_filter: SideFilter,
-    ) -> Result<SyncPlan> {
-        let vanilla =
-            crate::mc::version::ensure_version(dl, &inst.instance.minecraft, None).await?;
-        let mc_version = vanilla.id;
-
-        let loader = inst.instance.loader.clone();
-        let resolve_loader = if loader == "none" {
-            "none"
-        } else {
-            loader.as_str()
-        };
-
-        // Filter declared dependencies if a target slug was specified
-        let deps_to_update: Vec<(String, String)> = inst
-            .dependencies
-            .iter()
-            .filter(|(slug, _)| target_slug.map(|t| t == slug.as_str()).unwrap_or(true))
-            .map(|(s, r)| (s.clone(), r.clone()))
-            .collect();
-
-        if deps_to_update.is_empty()
-            && let Some(target) = target_slug
-        {
-            bail!("mod '{target}' is not declared in mcv.toml");
-        }
-
-        let mut target_lock = current_lock.clone();
-        let mut to_delete = Vec::new();
-        let mut to_download = Vec::new();
-        let mut updated_mods = 0usize;
-        let mut filtered_client_mods = 0usize;
-
-        for (slug, range) in deps_to_update {
-            let resolved =
-                crate::mc::modrinth::resolve(dl, &slug, resolve_loader, &mc_version, &range)
-                    .await?;
-
-            let mut all = vec![resolved.declared.clone()];
-            all.extend(resolved.transitive);
-
-            for mut m in all {
-                m.declared = inst.dependencies.contains_key(&m.slug);
-
-                if let Some(existing) = target_lock.mods.iter_mut().find(|e| same_project(e, &m)) {
-                    if existing.version_id != m.version_id {
-                        updated_mods += 1;
-                        if existing.filename != m.filename {
-                            let old_file = dir.join(&existing.path).join(&existing.filename);
-                            if old_file.exists() {
-                                to_delete.push(old_file);
-                            }
-                        }
-                    }
-                    *existing = m.clone();
-                } else {
-                    target_lock.mods.push(m.clone());
-                }
-
-                let dest = dir.join(&m.path).join(&m.filename);
-                if side_filter == SideFilter::ServerOnly && m.side == "client" {
-                    filtered_client_mods += 1;
-                    if dest.exists() {
-                        to_delete.push(dest);
-                    }
-                    continue;
-                }
-
-                if !entry_file_ok(&dest, &m) && !m.url.is_empty() {
-                    to_download.push(entry_job(&m, dest));
-                }
-            }
-        }
-
-        dedupe_destinations(&mut target_lock);
-        Ok(SyncPlan {
-            to_download,
-            unrepairable: Vec::new(),
-            to_delete,
-            target_lock,
-            filtered_client_mods,
-            pruned_orphans: 0,
-            updated_mods,
-            added_mods: 0,
-            declared_slug: None,
-        })
     }
 
     /// Apply the synchronization plan: download missing artifacts, delete obsolete files, and
@@ -578,6 +376,7 @@ mod tests {
             slug: slug.to_string(),
             project_id: format!("{slug}-id"),
             version_id: format!("{slug}-v1"),
+            version_number: String::new(),
             name: slug.to_string(),
             filename: filename.to_string(),
             sha1: sha1.to_string(),
@@ -617,13 +416,17 @@ mod tests {
         canonical.project_id = "AANobbMI".to_string();
 
         assert!(
-            same_project(&pack_entry, &canonical),
+            pack_entry.is_same_project(&canonical),
             "same project id under different slugs must be recognised"
         );
 
         let mut target = Lock::new("1.21.1", "dummy");
         target.mods.push(pack_entry);
-        if let Some(existing) = target.mods.iter_mut().find(|e| same_project(e, &canonical)) {
+        if let Some(existing) = target
+            .mods
+            .iter_mut()
+            .find(|e| e.is_same_project(&canonical))
+        {
             *existing = canonical.clone();
         } else {
             target.mods.push(canonical.clone());
@@ -682,6 +485,35 @@ mod tests {
             plan.to_delete.is_empty(),
             "expected zero deletions for clean sync"
         );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn plan_sync_deletes_files_a_previous_lock_superseded() {
+        let tmp = std::env::temp_dir().join(format!("mcv-test-superseded-{}", util::uuid_v4()));
+        let mods_dir = tmp.join("mods");
+        std::fs::create_dir_all(&mods_dir).unwrap();
+
+        let jar = mods_dir.join("sodium-0.7.jar");
+        std::fs::write(&jar, b"new").unwrap();
+        let sha1 = util::sha1_file(&jar).unwrap();
+        let stale = mods_dir.join("sodium-0.6.jar");
+        std::fs::write(&stale, b"old").unwrap();
+
+        let mut lock = Lock::new("1.21.1", "dummy");
+        lock.mods
+            .push(test_mod("sodium", "sodium-0.7.jar", &sha1, &[], "both"));
+        lock.superseded = vec!["mods/sodium-0.6.jar".to_string()];
+
+        let plan = ModSync::plan_sync(&tmp, &lock, SideFilter::All).unwrap();
+
+        assert!(plan.to_delete.contains(&stale), "{:?}", plan.to_delete);
+        assert!(
+            plan.target_lock.superseded.is_empty(),
+            "a successful apply clears the record"
+        );
+        assert!(plan.to_download.is_empty());
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
