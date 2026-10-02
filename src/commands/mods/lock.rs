@@ -5,7 +5,7 @@ use anyhow::{Result, bail};
 use crate::core::config::Config;
 use crate::core::instance::Instance;
 use crate::core::lock::Lock;
-use crate::mc::index::{self, MetadataCache};
+use crate::mc::index::{self, Budget, MetadataCache};
 use crate::mc::modsync::{ModSync, SideFilter};
 use crate::mc::plan::{Level, LockState, SolveRequest, TargetPlan, lock_state};
 use crate::mc::resolve::{Declared, Prerelease, Requirement, Target, Upgrade};
@@ -20,6 +20,8 @@ pub struct Options<'a> {
     /// `--exclude-newer <YYYY-MM-DD>`: hide versions published after this date.
     pub exclude_newer: Option<&'a str>,
     pub force: bool,
+    /// `--no-fetch`: read no candidate jars, resolving from cached facts alone.
+    pub no_fetch: bool,
     pub json: bool,
 }
 
@@ -89,6 +91,7 @@ pub async fn plan_for(
     inst: &Instance,
     lock: &Lock,
     target: &Target,
+    budget: Budget,
 ) -> Result<TargetPlan> {
     let cfg = Config::load()?;
     let dl = Downloader::new(&cfg);
@@ -104,7 +107,7 @@ pub async fn plan_for(
 
     let cache = MetadataCache::new();
     let installed = index::installed_facts(dir, lock);
-    let resolution = index::solve(&dl, &cache, target, &declared, lock, installed).await?;
+    let resolution = index::solve(&dl, &cache, target, &declared, lock, installed, budget).await?;
     Ok(TargetPlan::new(
         lock,
         resolution,
@@ -135,7 +138,7 @@ pub async fn solve_and_write(
 
     // Entries nothing declares (local files, `--no-save` adds, modpack installs) exist only in the
     // lockfile, so a re-lock has to carry them over instead of rebuilding from mcv.toml alone.
-    let plan = plan_for(dir, inst, &lock, &target).await?;
+    let plan = plan_for(dir, inst, &lock, &target, budget_of(opts)).await?;
 
     report(&plan, &target, opts.json);
     if !plan.complete && !opts.force {
@@ -208,6 +211,15 @@ pub fn report(plan: &TargetPlan, target: &Target, json: bool) {
             Level::Warning => crate::util::warn(&line.text),
             Level::Error => crate::util::error(&line.text),
         }
+    }
+}
+
+/// What this invocation may spend to read the versions it selected.
+///
+pub fn budget_of(opts: &Options<'_>) -> Budget {
+    match opts.no_fetch {
+        true => Budget::cached_only(),
+        false => Budget::default(),
     }
 }
 

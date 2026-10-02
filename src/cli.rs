@@ -67,6 +67,9 @@ pub enum Command {
         /// Do not save to mcv.toml dependencies
         #[arg(long)]
         no_save: bool,
+        /// Resolve from cached facts only, without downloading candidate jars to read what they declare
+        #[arg(long)]
+        no_fetch: bool,
     },
     /// Search mods interactively on Modrinth (fzf-style)
     Search {
@@ -110,6 +113,9 @@ pub enum Command {
         /// Write the resolvable subset even when blockers remain
         #[arg(long)]
         force: bool,
+        /// Resolve from cached facts only, without downloading candidate jars to read what they declare
+        #[arg(long)]
+        no_fetch: bool,
     },
     /// Sync and complete missing files based on mcv.lock
     Sync {

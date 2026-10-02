@@ -43,7 +43,14 @@ pub async fn run(opts: &Options<'_>) -> Result<()> {
 
     if opts.dry_run {
         let lock = Lock::load_or_new(&dir)?;
-        let plan = super::lock::plan_for(&dir, &inst, &lock, &target).await?;
+        let plan = super::lock::plan_for(
+            &dir,
+            &inst,
+            &lock,
+            &target,
+            crate::mc::index::Budget::default(),
+        )
+        .await?;
         super::lock::report(&plan, &target, opts.json);
         return match plan.complete {
             true => Ok(()),
@@ -81,6 +88,7 @@ pub async fn run(opts: &Options<'_>) -> Result<()> {
             prerelease: opts.prerelease,
             exclude_newer: opts.exclude_newer,
             force: false,
+            no_fetch: false,
             json: opts.json,
         };
         super::lock::solve_and_write(&dir, &inst, lock, prerelease, &lock_opts).await?;

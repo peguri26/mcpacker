@@ -157,6 +157,7 @@ pub fn kind_name(kind: DiagnosticKind) -> &'static str {
         DiagnosticKind::Incompatible => "incompatible",
         DiagnosticKind::ProjectNotIndexed => "project-not-indexed",
         DiagnosticKind::AvoidedConflict => "avoided-conflict",
+        DiagnosticKind::UnjudgedVersion => "unjudged-version",
     }
 }
 

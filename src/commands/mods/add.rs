@@ -5,13 +5,19 @@ use anyhow::{Context, Result, bail};
 use crate::core::config::Config;
 use crate::core::instance::Instance;
 use crate::core::lock::{Lock, LockedMod};
-use crate::mc::index::{self, MetadataCache};
+use crate::mc::index::{self, Budget, MetadataCache};
 use crate::mc::modsync::{ModSync, SideFilter};
 use crate::mc::resolve::{Declared, Prerelease, Target, Upgrade};
 use crate::net::download::Downloader;
 use crate::util;
 
-pub async fn run(target: String, r#type: Option<&str>, no_deps: bool, no_save: bool) -> Result<()> {
+pub async fn run(
+    target: String,
+    r#type: Option<&str>,
+    no_deps: bool,
+    no_save: bool,
+    no_fetch: bool,
+) -> Result<()> {
     let dir = std::env::current_dir()?;
     let inst = Instance::load(&dir)?;
     let cfg = Config::load()?;
@@ -91,7 +97,12 @@ pub async fn run(target: String, r#type: Option<&str>, no_deps: bool, no_save: b
         .collect();
 
     let installed = index::installed_facts(&dir, &lock);
-    let resolution = index::solve(&dl, &cache, &target_spec, &declared, &lock, installed).await?;
+    let budget = match no_fetch {
+        true => Budget::cached_only(),
+        false => Budget::default(),
+    };
+    let resolution =
+        index::solve(&dl, &cache, &target_spec, &declared, &lock, installed, budget).await?;
     let mut plan = crate::mc::plan::TargetPlan::new(
         &lock,
         resolution,

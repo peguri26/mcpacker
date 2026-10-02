@@ -42,6 +42,20 @@ pub fn index_project_path(source: &str, project: &str) -> PathBuf {
     index_dir().join(source).join(format!("{file}.json"))
 }
 
+/// cache/jars — candidate jars downloaded only to read their metadata.
+///
+/// Content-addressed by the same SHA-1 the lock uses, so the bytes a resolution read are the bytes
+/// `sync` installs: no second download, and a corrupted file is re-fetched rather than trusted.
+pub fn jar_cache_dir() -> PathBuf {
+    cache_dir().join("jars")
+}
+
+/// cache/jars/<sha1>.jar — the SHA-1 is remote data, so it is sanitised like any other.
+pub fn jar_cache_path(sha1: &str) -> PathBuf {
+    let file = crate::util::safe_file_name(sha1).unwrap_or_else(|| "invalid".to_string());
+    jar_cache_dir().join(format!("{file}.jar"))
+}
+
 pub fn versions_dir() -> PathBuf {
     cache_dir().join("versions")
 }
@@ -186,5 +200,17 @@ mod tests {
         let p = index_project_path("modrinth", "../../etc/passwd");
         assert!(p.starts_with(index_dir()), "{}", p.display());
         assert!(!p.to_string_lossy().contains(".."));
+    }
+
+    #[test]
+    fn jar_cache_path_is_content_addressed_and_contained() {
+        let a = jar_cache_path("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+        let b = jar_cache_path("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+        assert_ne!(a, b, "the hash decides the file");
+        assert!(a.starts_with(jar_cache_dir()));
+
+        let escape = jar_cache_path("../../../../etc/passwd");
+        assert!(escape.starts_with(jar_cache_dir()), "{}", escape.display());
+        assert!(!escape.to_string_lossy().contains(".."));
     }
 }

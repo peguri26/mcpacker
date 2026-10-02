@@ -37,6 +37,13 @@ output as a plan plus a diagnostic report, mirroring the `SyncPlan` split from A
    ruled out for the rest of the solve, so the resolver can avoid a conflict instead of only
    reporting it. The bound is deliberate — most resolutions never need to backtrack — and a
    resolution that succeeds after backtracking carries a `Note` naming the versions it avoided.
+
+   Because the resolver is pure, it cannot read a jar itself. The index does that between resolves:
+   a version the answer selected whose bytes nobody has read is downloaded (within a byte and count
+   budget), parsed into the same fact store the resolver reads from, and the resolution is redone.
+   One `lock` therefore settles on a set that works, rather than being judged only after `sync` has
+   put the jars on disk. A resolution that leaves versions unread says so in a `Warning` — unknown
+   is not the same as fine, and it must not read as verified.
 2. **Three-valued logic.** Every edge evaluates to `Satisfied`, `Violated` or `Unknown`. `Unknown`
    (no version metadata for the target project, e.g. an untracked local jar) never counts as
    satisfied; it is reported as a warning rather than silently passing.

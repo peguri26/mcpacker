@@ -42,7 +42,8 @@ pub async fn run(cli: Cli) -> Result<()> {
             r#type,
             no_deps,
             no_save,
-        } => mods::add::run(target, r#type.as_deref(), no_deps, no_save).await,
+            no_fetch,
+        } => mods::add::run(target, r#type.as_deref(), no_deps, no_save, no_fetch).await,
         Command::Remove { target } => mods::remove::run(&target).await,
         Command::Lock {
             check,
@@ -51,6 +52,7 @@ pub async fn run(cli: Cli) -> Result<()> {
             prerelease,
             exclude_newer,
             force,
+            no_fetch,
         } => {
             mods::lock::run(&mods::lock::Options {
                 check,
@@ -59,6 +61,7 @@ pub async fn run(cli: Cli) -> Result<()> {
                 prerelease: &prerelease,
                 exclude_newer: exclude_newer.as_deref(),
                 force,
+                no_fetch,
                 json: cli.json,
             })
             .await

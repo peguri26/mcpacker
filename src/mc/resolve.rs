@@ -228,6 +228,8 @@ pub enum DiagnosticKind {
     ProjectNotIndexed,
     /// A version was skipped to avoid a conflict the metadata can prove (a Note, not a problem).
     AvoidedConflict,
+    /// A selected version whose own metadata nobody read, so its conflicts are unknown.
+    UnjudgedVersion,
 }
 
 /// A finding about the resolution. Severity, attribution, explanation and fix.

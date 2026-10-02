@@ -117,7 +117,8 @@ pub async fn run(
         } else {
             util::info(format!("installing {slug} into current instance..."));
         }
-        if let Err(e) = crate::commands::mods::add::run(slug.clone(), None, false, false).await {
+        if let Err(e) =
+            crate::commands::mods::add::run(slug.clone(), None, false, false, false).await {
             util::warn(format!("failed to install {slug}: {e:#}"));
             failures.push(slug.clone());
         }

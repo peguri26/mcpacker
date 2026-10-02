@@ -16,8 +16,8 @@ use crate::core::paths;
 use crate::mc::jarfacts::{self, JarFacts};
 use crate::mc::modrinth::{self, Project, Version};
 use crate::mc::resolve::{
-    Candidate, CandidateIndex, Channel, Declared, DiagnosticKind, Edge, EdgeKind, Environment,
-    Known, Provenance, Requirement, Resolution, Target, resolve,
+    Candidate, CandidateIndex, Channel, Declared, Diagnostic, DiagnosticKind, Edge, EdgeKind,
+    Environment, Known, Provenance, Requirement, Resolution, Severity, Target, resolve,
 };
 use crate::net::download::Downloader;
 
@@ -26,8 +26,9 @@ use crate::net::download::Downloader;
 const TTL: Duration = Duration::from_secs(3600);
 
 /// Bounded fetch-and-re-resolve rounds: a resolution discovers deeper dependencies as it goes, but
-/// a pathological graph must not loop forever.
-pub const MAX_ROUNDS: usize = 8;
+/// a pathological graph must not loop forever. The jar budget in [`Budget`] is the bound that
+/// actually binds for reading candidates; this one covers metadata and lets both interleave.
+pub const MAX_ROUNDS: usize = 16;
 
 /// One project's candidate material, as cached on disk.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -409,8 +410,97 @@ pub async fn project_meta(
     Ok(entry)
 }
 
+/// Registered candidates whose jar we would have to read to judge them.
+///
+/// Reading a candidate means downloading its jar (a few hundred KB to a few MB) and parsing the
+/// metadata inside. That is the only place a mod's conflicts are written down in a form the
+/// registry does not expose, so it is worth the bytes — within a budget.
+#[derive(Debug, Clone, Copy)]
+pub struct Budget {
+    /// Whether jars may be downloaded at all.
+    pub fetch: bool,
+    /// How many jars one solve may download.
+    pub jars: usize,
+    /// How many bytes one solve may download.
+    pub bytes: u64,
+}
+
+/// Twelve jars is enough to walk past a handful of conflicts, and small enough that a resolution
+/// never turns into a package manager's worth of traffic on a connection the user is paying for.
+pub const MAX_FETCH_JARS: usize = 12;
+pub const MAX_FETCH_BYTES: u64 = 64 << 20;
+
+impl Default for Budget {
+    fn default() -> Self {
+        Budget {
+            fetch: true,
+            jars: MAX_FETCH_JARS,
+            bytes: MAX_FETCH_BYTES,
+        }
+    }
+}
+
+impl Budget {
+    /// Resolve from what is already known: no jar is downloaded to judge a version.
+    pub fn cached_only() -> Self {
+        Budget {
+            fetch: false,
+            jars: 0,
+            bytes: 0,
+        }
+    }
+}
+
+/// What a solve has spent so far.
+#[derive(Default)]
+struct Spent {
+    jars: usize,
+    bytes: u64,
+}
+
+impl Spent {
+    /// Whether one more jar of this size still fits in the budget.
+    ///
+    /// A jar whose size the registry did not report is treated as free: refusing to read a version
+    /// because its metadata omitted a number would hide exactly the conflicts this exists to find.
+    fn affords(&self, size: u64, budget: &Budget) -> bool {
+        self.jars < budget.jars && (size == 0 || self.bytes.saturating_add(size) <= budget.bytes)
+    }
+
+    fn add(&mut self, size: u64) {
+        self.jars += 1;
+        self.bytes = self.bytes.saturating_add(size);
+    }
+}
+
+/// A candidate whose bytes nobody has read yet, with everything needed to fetch it.
+#[derive(Debug, Clone)]
+struct Unread {
+    slug: String,
+    project: String,
+    version: String,
+    sha1: String,
+    url: String,
+    size: u64,
+}
+
+impl Unread {
+    fn label(&self) -> String {
+        match self.version.is_empty() {
+            true => self.slug.clone(),
+            false => format!("{} {}", self.slug, self.version),
+        }
+    }
+}
+
 /// Solve for `target`, fetching whatever the index is missing and solving again until the answer
 /// stops changing (or [`MAX_ROUNDS`] is reached).
+///
+/// Two things are fetched, both lazily and only when the resolution actually depends on them:
+/// registry metadata for a project the index could not read, and — within [`Budget`] — the jar of a
+/// version the resolution selected. The second is what lets one `lock` settle on a working set: a
+/// version's conflicts are written inside its own metadata, so without reading it a resolution can
+/// only be judged after `sync` has put the jars on disk.
 pub async fn solve(
     dl: &Downloader,
     cache: &MetadataCache,
@@ -418,6 +508,7 @@ pub async fn solve(
     declared: &[Declared],
     current: &Lock,
     installed: Vec<InstalledArtifact>,
+    budget: Budget,
 ) -> Result<Resolution> {
     let mut index = RegistryIndex::default();
     for artifact in installed {
@@ -427,37 +518,149 @@ pub async fn solve(
     // A project that failed to fetch is not retried every round: the answer will not change, and
     // the diagnostic already says the index cannot read it.
     let mut unfetchable: BTreeSet<String> = BTreeSet::new();
+    let mut spent = Spent::default();
+    let mut unread: Vec<(String, &'static str)> = Vec::new();
 
     for _ in 0..MAX_ROUNDS {
         let missing: Vec<String> = unresolved_projects(&resolution, &index)
             .into_iter()
             .filter(|project| !unfetchable.contains(project))
             .collect();
-        if missing.is_empty() {
-            return Ok(resolution);
-        }
-        let mut fetched = 0usize;
-        for project in missing {
-            match project_meta(dl, cache, &project).await {
-                Ok(entry) => {
-                    index.insert(entry);
-                    fetched += 1;
+        if !missing.is_empty() {
+            let mut fetched = 0usize;
+            for project in missing {
+                match project_meta(dl, cache, &project).await {
+                    Ok(entry) => {
+                        index.insert(entry);
+                        fetched += 1;
+                    }
+                    // A project we cannot read stays unindexed; the resolution already says so.
+                    Err(e) => {
+                        unfetchable.insert(project.clone());
+                        crate::util::warn(format!(
+                            "could not index '{project}': {e:#} (reported as unknown)"
+                        ));
+                    }
                 }
-                // A project we cannot read stays unindexed; the resolution already says so.
+            }
+            if fetched > 0 {
+                resolution = resolve(target, declared, current, &index)?;
+                continue;
+            }
+        }
+
+        let unjudged = unread_candidates(&resolution, &index);
+        if unjudged.is_empty() {
+            break;
+        }
+        if !budget.fetch {
+            unread.extend(unjudged.iter().map(|u| (u.label(), NO_FETCH)));
+            break;
+        }
+        let mut read = 0usize;
+        for entry in unjudged {
+            let size = match spent.affords(entry.size, &budget) {
+                true => entry.size,
+                false => {
+                    unread.push((entry.label(), OVER_BUDGET));
+                    continue;
+                }
+            };
+            match read_candidate(dl, &entry, &mut index).await {
+                // Bytes that were already in the cache cost nothing to reuse.
+                Ok(downloaded) => {
+                    spent.add(if downloaded { size } else { 0 });
+                    read += 1;
+                }
                 Err(e) => {
-                    unfetchable.insert(project.clone());
-                    crate::util::warn(format!(
-                        "could not index '{project}': {e:#} (reported as unknown)"
-                    ));
+                    crate::util::warn(format!("could not read {}: {e:#}", entry.label()));
+                    unread.push((entry.label(), READ_FAILED));
                 }
             }
         }
-        if fetched == 0 {
-            return Ok(resolution);
+        // Nothing was read this round, so another pass would read the same set and fail again.
+        if read == 0 {
+            break;
         }
         resolution = resolve(target, declared, current, &index)?;
     }
+
+    if resolution.is_complete() && !unread.is_empty() {
+        resolution.diagnostics.push(unread_warning(&unread, budget));
+    }
     Ok(resolution)
+}
+
+/// Why a version was left unread.
+const NO_FETCH: &str = "fetching is off (--no-fetch)";
+const OVER_BUDGET: &str = "the fetch budget is used up";
+const READ_FAILED: &str = "the download failed";
+
+/// Selected versions whose bytes nobody has read, in the order the resolution lists them.
+///
+/// Only `mods` entries can be read this way, only ones with a hash to fetch by and a URL to fetch
+/// from, and only ones nobody has read before: an installed jar and a cached fact are both
+/// knowledge, and knowledge is never fetched twice.
+fn unread_candidates(resolution: &Resolution, index: &RegistryIndex) -> Vec<Unread> {
+    resolution
+        .mods
+        .iter()
+        .filter(|m| m.path == "mods" && !m.url.trim().is_empty() && !m.sha1.trim().is_empty())
+        .filter(|m| !index.installed.contains_key(&m.sha1) && jarfacts::cached(&m.sha1).is_none())
+        .map(|m| Unread {
+            slug: m.slug.clone(),
+            project: m.project_id.clone(),
+            version: m.version_number.clone(),
+            sha1: m.sha1.clone(),
+            url: m.url.clone(),
+            size: m.size.max(0) as u64,
+        })
+        .collect()
+}
+
+/// Download one candidate's jar to read what it declares, and remember it for the next resolve.
+///
+async fn read_candidate(dl: &Downloader, entry: &Unread, index: &mut RegistryIndex) -> Result<bool> {
+    let path = paths::jar_cache_path(&entry.sha1);
+    let downloaded = !path.exists();
+    dl.download_to(&entry.url, &path, Some(&entry.sha1)).await?;
+    let facts = jarfacts::read_cached(&entry.sha1, &path)?;
+    index.insert_installed(InstalledArtifact {
+        sha1: entry.sha1.clone(),
+        project: entry.project.clone(),
+        slug: entry.slug.clone(),
+        facts,
+    });
+    Ok(downloaded)
+}
+
+/// One caveat instead of one per version.
+///
+/// A resolution that did not read its own selections can still be the best answer available, but it
+/// must not look like a verified one: what these versions declare about each other is unknown, and
+/// unknown is not the same as fine.
+fn unread_warning(unread: &[(String, &'static str)], budget: Budget) -> Diagnostic {
+    let shown: Vec<String> = unread.iter().take(3).map(|(label, _)| label.clone()).collect();
+    let rest = unread.len().saturating_sub(shown.len());
+    let mut what = shown.join(", ");
+    if rest > 0 {
+        what.push_str(&format!(" and {rest} more"));
+    }
+    let reason = unread.first().map(|(_, r)| *r).unwrap_or("");
+    Diagnostic {
+        severity: Severity::Warning,
+        kind: DiagnosticKind::UnjudgedVersion,
+        project: String::new(),
+        required_by: Vec::new(),
+        message: format!(
+            "{} selected version(s) were not read ({reason}), so conflicts they declare are not visible: {what}",
+            unread.len()
+        ),
+        fix: match budget.fetch {
+            true => None,
+            false => Some("re-run without --no-fetch to read them".to_string()),
+        },
+    }
 }
 
 /// Projects a resolution could not answer only because the index has never seen them.
@@ -597,6 +800,122 @@ mod tests {
             }
         }
         assert_eq!(index.lookup("unknown-mod"), Known::Unindexed);
+    }
+
+    #[test]
+    fn the_fetch_budget_bounds_count_and_bytes() {
+        let budget = Budget {
+            fetch: true,
+            jars: 2,
+            bytes: 1000,
+        };
+        let mut spent = Spent::default();
+        assert!(spent.affords(600, &budget));
+        spent.add(600);
+        assert!(!spent.affords(500, &budget), "600 + 500 is over the byte budget");
+        assert!(
+            spent.affords(0, &budget),
+            "a size the registry did not report must not hide a version"
+        );
+        spent.add(0);
+        assert!(!spent.affords(0, &budget), "two jars is the cap");
+    }
+
+    #[test]
+    fn a_selected_version_nobody_read_is_unjudged() {
+        let known = format!("test-known-{}", crate::util::uuid_v4());
+        let mut facts = JarFacts::default();
+        facts.mods.push(mod_entry("iris", false, Vec::new()));
+        crate::mc::jarfacts::cache_store(&known, &facts).unwrap();
+
+        let mut index = RegistryIndex::default();
+        let resolution = Resolution {
+            mods: vec![
+                locked("sodium", "s-sha1", "mods", "https://cdn.example/sodium.jar"),
+                // Read once already: knowledge is not fetched twice.
+                locked("iris", &known, "mods", "https://cdn.example/iris.jar"),
+                // A local file has no hash to fetch by and no URL to fetch from.
+                locked("local-tweak", "", "mods", ""),
+                // Not a mod, so there is no metadata of this kind inside it.
+                locked("some-pack", "p-sha1", "resourcepacks", "https://cdn.example/p.zip"),
+            ],
+            changes: Vec::new(),
+            diagnostics: Vec::new(),
+        };
+
+        let unread = unread_candidates(&resolution, &index);
+
+        assert_eq!(
+            unread.iter().map(|u| u.label()).collect::<Vec<_>>(),
+            vec!["sodium 0.6"],
+            "only versions nobody has read are candidates for reading"
+        );
+        assert_eq!(unread[0].sha1, "s-sha1");
+
+        // Once its bytes are in hand, the same resolution has nothing left to read.
+        index.insert_installed(InstalledArtifact {
+            sha1: "s-sha1".to_string(),
+            project: "AANobbMI".to_string(),
+            slug: "sodium".to_string(),
+            facts: JarFacts::default(),
+        });
+        assert!(unread_candidates(&resolution, &index).is_empty());
+
+        let _ = std::fs::remove_file(
+            crate::core::paths::mcv_home()
+                .join("jarfacts")
+                .join(format!("{known}.json")),
+        );
+    }
+
+    #[test]
+    fn the_unread_caveat_names_what_it_could_not_check() {
+        let unread: Vec<(String, &'static str)> = [
+            "sodium 0.9",
+            "iris 1.8.8",
+            "lithium 0.14",
+            "modmenu 11",
+        ]
+        .iter()
+        .map(|label| (label.to_string(), OVER_BUDGET))
+        .collect();
+
+        let warning = unread_warning(&unread, Budget::default());
+
+        assert_eq!(warning.severity, Severity::Warning, "unknown is not fine");
+        assert!(
+            warning.message.contains("4 selected version(s)"),
+            "{}",
+            warning.message
+        );
+        assert!(warning.message.contains("and 1 more"), "{}", warning.message);
+        assert!(warning.message.contains("the fetch budget"), "{}", warning.message);
+        assert!(warning.fix.is_none(), "the budget is ours, not the user's fault");
+
+        let off = unread_warning(&unread, Budget::cached_only());
+        assert!(
+            off.fix.as_deref().unwrap_or_default().contains("--no-fetch"),
+            "the way out is the flag the user set: {:?}",
+            off.fix
+        );
+    }
+
+    fn locked(slug: &str, sha1: &str, path: &str, url: &str) -> crate::core::lock::LockedMod {
+        crate::core::lock::LockedMod {
+            slug: slug.to_string(),
+            project_id: format!("{slug}-project"),
+            version_id: format!("{slug}-v1"),
+            version_number: "0.6".to_string(),
+            name: slug.to_string(),
+            filename: format!("{slug}.jar"),
+            sha1: sha1.to_string(),
+            url: url.to_string(),
+            size: 1024,
+            path: path.to_string(),
+            declared: true,
+            dependencies: Vec::new(),
+            side: "client".to_string(),
+        }
     }
 
     #[test]

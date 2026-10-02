@@ -101,6 +101,53 @@ pub struct SyncReport {
 pub struct ModSync;
 
 impl ModSync {
+    /// Copy jars the resolver already downloaded to read their metadata, instead of fetching them
+    /// again. Returns how many were reused and the jobs that still need the network.
+    ///
+    /// The blob is verified after copying: `cache/jars` is a cache, so a truncated or tampered file
+    /// must send the job back to the network instead of being trusted by path.
+    fn reuse_cached_jars(blobs: &Path, jobs: &[Job]) -> (usize, Vec<Job>) {
+        let mut reused = 0usize;
+        let mut left = Vec::new();
+        for job in jobs {
+            let blob = job
+                .sha1
+                .as_deref()
+                .filter(|sha1| !sha1.trim().is_empty())
+                .map(|sha1| blobs.join(format!("{}.jar", crate::util::safe_file_name(sha1).unwrap_or_else(|| "invalid".to_string()))));
+            let copied = match &blob {
+                Some(blob) if blob.exists() => {
+                    if let Some(parent) = job.dest.parent()
+                        && let Err(e) = std::fs::create_dir_all(parent)
+                    {
+                        crate::util::warn(format!("could not prepare {}: {e}", parent.display()));
+                    }
+                    match std::fs::copy(blob, &job.dest) {
+                        Ok(_) => {
+                            let ok = util::sha1_file(&job.dest)
+                                .map(|got| got == job.sha1.clone().unwrap_or_default())
+                                .unwrap_or(false);
+                            if !ok {
+                                // Never leave a half-trusted file where a download would look
+                                // like it succeeded.
+                                let _ = std::fs::remove_file(&job.dest);
+                            }
+                            ok
+                        }
+                        Err(_) => false,
+                    }
+                }
+                _ => false,
+            };
+            if copied {
+                reused += 1;
+            } else {
+                left.push(job.clone());
+            }
+        }
+        (reused, left)
+    }
+
     /// Plan disk synchronization against an existing lockfile.
     ///
     /// Verifies existing files against their expected SHA-1 hashes, queues missing
@@ -325,11 +372,20 @@ impl ModSync {
     pub async fn apply(dl: &Downloader, dir: &Path, plan: &SyncPlan) -> Result<SyncReport> {
         let mut downloaded = 0usize;
         if !plan.to_download.is_empty() {
-            util::info(format!(
-                "downloading {} missing or updated mod files...",
-                plan.to_download.len()
-            ));
-            downloaded = dl.download_many(plan.to_download.clone()).await?;
+            let (reused, jobs) =
+                Self::reuse_cached_jars(&crate::core::paths::jar_cache_dir(), &plan.to_download);
+            if reused > 0 {
+                util::info(format!(
+                    "reused {reused} mod file(s) already downloaded while resolving"
+                ));
+            }
+            if !jobs.is_empty() {
+                util::info(format!(
+                    "downloading {} missing or updated mod files...",
+                    jobs.len()
+                ));
+            }
+            downloaded = reused + dl.download_many(jobs).await?;
         }
 
         let mut deleted = 0usize;
@@ -460,6 +516,46 @@ mod tests {
         dedupe_destinations(&mut lock);
         assert_eq!(lock.mods.len(), 1, "one destination path, one entry");
         assert!(lock.mods[0].declared, "the declared entry wins");
+    }
+
+    #[test]
+    fn sync_reuses_a_jar_the_resolver_downloaded() {
+        let tmp = std::env::temp_dir().join(format!("mcv-test-blob-{}", util::uuid_v4()));
+        let blobs = tmp.join("jars");
+        let mods = tmp.join("mods");
+        std::fs::create_dir_all(&blobs).unwrap();
+        std::fs::create_dir_all(&mods).unwrap();
+
+        let bytes = b"jar bytes".to_vec();
+        let sha1 = util::sha1_hex(&bytes);
+        let blob = blobs.join(format!("{sha1}.jar"));
+        std::fs::write(&blob, &bytes).unwrap();
+        let job = Job {
+            url: "https://example.com/x.jar".to_string(),
+            dest: mods.join("x.jar"),
+            sha1: Some(sha1.clone()),
+        };
+
+        let (reused, left) = ModSync::reuse_cached_jars(&blobs, std::slice::from_ref(&job));
+        assert_eq!((reused, left.len()), (1, 0), "the blob is the file");
+        assert_eq!(std::fs::read(&job.dest).unwrap(), bytes);
+
+        // A corrupted blob is not trusted: the job goes back to the network, and the bad copy
+        // does not stay behind looking like a success.
+        std::fs::write(&blob, b"truncated").unwrap();
+        let (reused, left) = ModSync::reuse_cached_jars(&blobs, std::slice::from_ref(&job));
+        assert_eq!((reused, left.len()), (0, 1));
+        assert!(!job.dest.exists(), "the failed copy is cleaned up");
+
+        // A file with no hash has no blob to reuse.
+        let unhashed = Job {
+            sha1: None,
+            ..job.clone()
+        };
+        let (reused, left) = ModSync::reuse_cached_jars(&blobs, &[unhashed]);
+        assert_eq!((reused, left.len()), (0, 1));
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]

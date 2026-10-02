@@ -42,7 +42,14 @@ pub async fn run(check: bool, target: Option<&str>, json: bool) -> Result<()> {
         upgrade: crate::mc::resolve::Upgrade::All,
         with_dependencies: true,
     };
-    let plan = crate::commands::mods::lock::plan_for(&dir, &inst, &lock, &target).await?;
+    let plan = crate::commands::mods::lock::plan_for(
+        &dir,
+        &inst,
+        &lock,
+        &target,
+        crate::mc::index::Budget::default(),
+    )
+    .await?;
 
     if check {
         crate::commands::mods::lock::report(&plan, &target, json);
