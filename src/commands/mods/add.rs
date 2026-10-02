@@ -35,6 +35,14 @@ pub async fn run(
     let cfg = Config::load()?;
     let dl = Downloader::new(&cfg);
     let cache = MetadataCache::new();
+    let target_spec = Target {
+        minecraft: inst.instance.minecraft.clone(),
+        loader: inst.instance.loader.clone(),
+        prerelease: Prerelease::IfNecessary,
+        exclude_newer: None,
+        upgrade: Upgrade::None,
+        with_dependencies: !no_deps,
+    };
 
     // A path with a file behind it is a local install; anything else is a registry slug.
     let mut local = copy_local(&dir, &target, r#type)?;
@@ -42,7 +50,7 @@ pub async fn run(
         if no_fetch {
             util::info(format!("not identifying {}: --no-fetch", jar.filename));
         } else {
-            jar.identified = identify(&dl, &cache, jar).await;
+            jar.identified = identify(&dl, &cache, jar, Some(&target_spec)).await;
         }
         // Nobody publishes these bytes: the lock entry is the only record of the file, and the
         // dependency graph simply has a hole where it is.
@@ -84,15 +92,9 @@ pub async fn run(
             .clone(),
         None => {
             let (source, key) = crate::mc::source::parse_project(&target);
-            if source != crate::mc::source::SourceId::Modrinth {
-                bail!(
-                    "'{key}' is a {} project, which this build cannot read yet (run 'mcv doctor' for the registry routes)",
-                    source.as_str()
-                );
-            }
-            let entry = match index::project_meta(&dl, &cache, &key).await {
+            let entry = match index::project_meta(&dl, &cache, &key, Some(&target_spec)).await {
                 Ok(entry) => entry,
-                Err(e) => bail!("'{target}' is not in the index (Modrinth): {e}"),
+                Err(e) => bail!("'{target}' is not in the index ({}): {e}", source.as_str()),
             };
             if entry.slug != key {
                 util::info(format!("resolved '{target}' to '{}'", entry.slug));
@@ -100,20 +102,20 @@ pub async fn run(
             entry
         }
     };
+    // The declaration is written in the key a lock entry answers to, which for a non-default
+    // registry is the qualified one: `jei` alone means Modrinth, and this project is not that.
+    let declared_key = crate::mc::source::qualify(
+        crate::mc::source::parse_project(&project.project_id).0,
+        &project.slug,
+    );
     let slug = project.slug.clone();
 
     let mut declared_inst = inst.clone();
-    declared_inst.dependencies.insert(slug.clone(), "*".to_string());
+    declared_inst
+        .dependencies
+        .insert(declared_key, "*".to_string());
 
     let already_locked = lock.mods.iter().any(|m| m.names(&slug));
-    let target_spec = Target {
-        minecraft: inst.instance.minecraft.clone(),
-        loader: inst.instance.loader.clone(),
-        prerelease: Prerelease::IfNecessary,
-        exclude_newer: None,
-        upgrade: Upgrade::None,
-        with_dependencies: !no_deps,
-    };
 
     // The version the user handed over is the version to keep: showing it to the resolver as the
     // current lock is what stops the minimum-change rule from moving the project to whatever is
@@ -273,6 +275,7 @@ async fn identify(
     dl: &Downloader,
     cache: &MetadataCache,
     jar: &LocalJar,
+    target: Option<&Target>,
 ) -> Option<(index::CachedProject, modrinth::Version)> {
     let version = match modrinth::version_by_hash(dl, &jar.sha1).await {
         Ok(Some(version)) => version,
@@ -285,7 +288,7 @@ async fn identify(
             return None;
         }
     };
-    match index::project_meta(dl, cache, &version.project_id).await {
+    match index::project_meta(dl, cache, &version.project_id, target).await {
         Ok(project) => {
             util::info(format!(
                 "{} is {} {} ({})",

@@ -345,7 +345,7 @@ pub(crate) fn mod_dir(project_type: &str) -> &'static str {
     }
 }
 
-fn urlencode(s: &str) -> String {
+pub(crate) fn urlencode(s: &str) -> String {
     // 只编码非字母数字字符（slug 一般安全）
     let mut out = String::with_capacity(s.len());
     for b in s.bytes() {

@@ -9,6 +9,7 @@ use crate::core::config::Config;
 use crate::util;
 
 use super::provider::{DownloadProvider, provider_for};
+use crate::mc::source::Route;
 
 /// Retry budget per file: a stalled or truncated transfer is retried before giving up
 const MAX_ATTEMPTS: usize = 3;
@@ -43,6 +44,58 @@ pub struct Downloader {
     pub client: reqwest::Client,
     pub provider: Arc<dyn DownloadProvider>,
     pub concurrency: usize,
+    /// Where CurseForge metadata comes from, and with what credential.
+    pub curseforge: CurseForgeAccess,
+}
+
+/// Which CurseForge route this install reads through.
+///
+/// Chosen once, from the configuration, because it decides what can be asked: the official API
+/// answers fingerprint lookups but wants a key, and the community mirror needs no key and has no
+/// such endpoint. Deciding it per call would let two parts of one run disagree.
+#[derive(Clone, Debug)]
+pub struct CurseForgeAccess {
+    pub route: Route,
+    pub base: String,
+    /// Present only on the official route.
+    pub key: Option<String>,
+}
+
+const CURSEFORGE_API: &str = "https://api.curseforge.com/v1";
+/// A mirror run by the community, reached without a key of our own. Its project asks integrators to
+/// identify themselves, which the request user agent does, and it is only used for metadata:
+/// artifact downloads stay pointed at the official CDN.
+const CURSEFORGE_MIRROR: &str = "https://mod.mcimirror.top/curseforge/v1";
+
+impl CurseForgeAccess {
+    /// The one place that decides which route is in use, so the client and the report of what the
+    /// install can do cannot disagree about it.
+    pub fn from_config(cfg: &Config) -> Self {
+        match cfg.curseforge_key.trim().is_empty() {
+            true => CurseForgeAccess {
+                route: Route::Mirror,
+                base: CURSEFORGE_MIRROR.to_string(),
+                key: None,
+            },
+            false => CurseForgeAccess {
+                route: Route::Official,
+                base: CURSEFORGE_API.to_string(),
+                key: Some(cfg.curseforge_key.clone()),
+            },
+        }
+    }
+
+    /// The headers every CurseForge request needs.
+    ///
+    /// The mirror asks to be told who is calling; that identity is the request user agent the
+    /// whole client already sends, so there is nothing extra to fake here.
+    pub fn headers(&self) -> Vec<(&'static str, String)> {
+        let mut headers = Vec::new();
+        if let Some(key) = &self.key {
+            headers.push(("x-api-key", key.clone()));
+        }
+        headers
+    }
 }
 
 /// 代理解析：config.proxy-url > HTTPS_PROXY/ALL_PROXY 环境变量 > 默认 127.0.0.1:7890
@@ -96,6 +149,7 @@ impl Downloader {
             client,
             provider: Arc::from(provider_for(cfg)),
             concurrency: cfg.concurrency.max(1),
+            curseforge: CurseForgeAccess::from_config(cfg),
         }
     }
 
@@ -119,6 +173,48 @@ impl Downloader {
             Err(e) if is_not_found(&e) => Ok(None),
             Err(e) => Err(e),
         }
+    }
+
+    /// A metadata GET with headers, which is what an API that wants a key looks like.
+    ///
+    /// Deliberately *not* routed through the artifact mirror: a mirror for downloads is not a
+    /// mirror for a metadata API, and rewriting the host there would send an API key somewhere it
+    /// was never meant to go.
+    pub async fn get_text_with(&self, url: &str, headers: &[(&str, &str)]) -> Result<String> {
+        let mut last: Option<anyhow::Error> = None;
+        for attempt in 0..2 {
+            if attempt > 0 {
+                tokio::time::sleep(Duration::from_millis(500 * attempt as u64)).await;
+            }
+            match self.get_once_with(url, headers).await {
+                Ok(bytes) => return String::from_utf8(bytes).context("响应不是 UTF-8"),
+                Err(e) => last = Some(e),
+            }
+        }
+        Err(last.expect("循环至少执行一次"))
+    }
+
+    async fn get_once_with(&self, url: &str, headers: &[(&str, &str)]) -> Result<Vec<u8>> {
+        let mut req = self.client.get(url);
+        for (name, value) in headers {
+            req = req.header(*name, *value);
+        }
+        let resp = req
+            .send()
+            .await
+            .with_context(|| format!("request failed: {url}"))?;
+        if !resp.status().is_success() {
+            return Err(HttpStatus {
+                status: resp.status().as_u16(),
+                url: url.to_string(),
+            }
+            .into());
+        }
+        Ok(resp
+            .bytes()
+            .await
+            .context("failed to read response bytes")?
+            .to_vec())
     }
 
     /// 下载到 dest；已存在且 sha1 正确则跳过；失败重试一次

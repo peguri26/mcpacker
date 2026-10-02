@@ -76,10 +76,25 @@ fn default_both() -> String {
 }
 
 impl LockedMod {
-    /// Does this entry describe `name`, given either its slug or its project id?
+    /// The key this entry answers to, in the same form a declaration and a dependency edge use.
+    ///
+    /// The bare slug stops being an answer once two registries can hold the same slug: a CurseForge
+    /// `jei` and a Modrinth `jei` are different projects, and only the qualified key says which one
+    /// this is. For the default registry the key *is* the slug, so nothing written earlier changes
+    /// meaning.
+    pub fn key(&self) -> String {
+        let source = crate::mc::source::parse_project(&self.project_id).0;
+        match self.slug.trim().is_empty() {
+            true => self.project_id.clone(),
+            false => crate::mc::source::qualify(source, &self.slug),
+        }
+    }
+
+    /// Does this entry describe `name`, given its slug or its project id?
     ///
     /// Matching on the slug alone is not enough: a modpack install records `slug = project_id`
-    /// (`AANobbMI`), so the same mod would look like two projects.
+    /// (`AANobbMI`), so the same mod would look like two projects. Entry-to-entry comparisons want
+    /// this looser match; comparing a *declaration* wants [`LockedMod::key`].
     pub fn names(&self, name: &str) -> bool {
         (!self.slug.is_empty() && self.slug == name)
             || (!self.project_id.is_empty() && self.project_id == name)
@@ -185,5 +200,25 @@ mod tests {
 
         assert!(pack_entry.is_same_project(&canonical));
         assert!(!entry("sodium", "AANobbMI").is_same_project(&entry("lithium", "gvQqBUqZ")));
+    }
+
+    #[test]
+    fn an_entry_answers_to_its_qualified_key() {
+        // Two registries can both publish a `jei`, and a declaration answers for exactly one of
+        // them: the bare slug is the default registry's, so the other one has to be qualified.
+        assert_eq!(entry("sodium", "AANobbMI").key(), "sodium");
+        assert_eq!(entry("jei", "cf:238222").key(), "cf:jei");
+        assert_ne!(
+            entry("jei", "cf:238222").key(),
+            entry("jei", "MRLYID").key(),
+            "same slug, different registry, different project"
+        );
+
+        // Entry-to-entry comparison stays tolerant: a modpack's `slug = project_id` entry is the
+        // same project as the one `add` recorded.
+        let cf = entry("jei", "cf:238222");
+        assert!(cf.names("jei"));
+        assert!(cf.names("cf:238222"));
+        assert!(!cf.names("cf:jei"), "only the key carries the registry");
     }
 }

@@ -15,6 +15,7 @@ use crate::core::lock::Lock;
 use crate::core::paths;
 use crate::mc::jarfacts::{self, JarFacts};
 use crate::mc::modrinth::{self, Project, Version};
+use crate::mc::source::{self, SourceId};
 use crate::mc::resolve::{
     Candidate, CandidateIndex, Channel, Declared, Diagnostic, DiagnosticKind, Edge, EdgeKind,
     Environment, Known, Provenance, Requirement, Resolution, Severity, Target, resolve,
@@ -199,11 +200,26 @@ pub struct RegistryIndex {
 
 impl RegistryIndex {
     pub fn insert(&mut self, entry: CachedProject) {
-        self.aliases
-            .insert(entry.slug.clone(), entry.slug.clone());
-        self.aliases
-            .insert(entry.project_id.clone(), entry.slug.clone());
-        self.projects.insert(entry.slug.clone(), entry);
+        // Two registries can hold a project with the same slug — CurseForge has a `jei` and so does
+        // Modrinth — so only the bare slug of the default registry is an alias, and every alias of
+        // a non-default registry is qualified. A key nobody qualified is not matched to something
+        // it might not mean.
+        let source = source::parse_project(&entry.project_id).0;
+        let canonical = self.canonical_key(&entry);
+        for key in [
+            entry.project_id.clone(),
+            source::qualify(source, &entry.slug),
+        ] {
+            self.aliases.insert(key, canonical.clone());
+        }
+        self.projects.insert(canonical, entry);
+    }
+
+    /// The key a project is stored and looked up under: bare for the default registry, prefixed
+    /// otherwise.
+    fn canonical_key(&self, entry: &CachedProject) -> String {
+        let source = source::parse_project(&entry.project_id).0;
+        source::qualify(source, &entry.slug)
     }
 
     pub fn insert_installed(&mut self, artifact: InstalledArtifact) {
@@ -324,7 +340,6 @@ pub struct MetadataCache {
     dir: Option<PathBuf>,
     ttl: Duration,
 }
-
 impl Default for MetadataCache {
     fn default() -> Self {
         Self::new()
@@ -348,19 +363,19 @@ impl MetadataCache {
         }
     }
 
-    fn path(&self, project: &str) -> PathBuf {
+    fn path(&self, source: SourceId, project: &str) -> PathBuf {
         match &self.dir {
             Some(dir) => dir.join(format!(
                 "{}.json",
                 crate::util::safe_file_name(project).unwrap_or_else(|| "unknown".to_string())
             )),
-            None => paths::index_project_path("modrinth", project),
+            None => paths::index_project_path(source.as_str(), project),
         }
     }
 
     /// A fresh cached entry, or `None` when it is missing, unreadable, or past its TTL.
-    pub fn load(&self, project: &str) -> Option<CachedProject> {
-        let text = std::fs::read_to_string(self.path(project)).ok()?;
+    pub fn load(&self, source: SourceId, project: &str) -> Option<CachedProject> {
+        let text = std::fs::read_to_string(self.path(source, project)).ok()?;
         let entry: CachedProject = serde_json::from_str(&text).ok()?;
         if now().saturating_sub(entry.fetched_at) < self.ttl.as_secs() {
             Some(entry)
@@ -369,8 +384,8 @@ impl MetadataCache {
         }
     }
 
-    pub fn store(&self, entry: &CachedProject) -> Result<()> {
-        let path = self.path(&entry.slug);
+    pub fn store(&self, source: SourceId, project: &str, entry: &CachedProject) -> Result<()> {
+        let path = self.path(source, project);
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
@@ -387,27 +402,56 @@ fn now() -> u64 {
         .unwrap_or(0)
 }
 
-/// Project facts from the cache, or from Modrinth when the cache is cold or expired.
+/// Project facts from the cache, or from the registry that owns the key, when the cache is cold or
+/// expired.
+///
+/// The key says which registry answers: a bare key is Modrinth, `cf:<id>` is CurseForge. Both are
+/// cached separately, so two configurations reading the same registry through different routes
+/// cannot silently share an answer. `target` is what a registry may narrow its answer to, and it is
+/// part of a CurseForge cache key because that answer depends on it.
 pub async fn project_meta(
     dl: &Downloader,
     cache: &MetadataCache,
     project: &str,
+    target: Option<&Target>,
 ) -> Result<CachedProject> {
-    if let Some(hit) = cache.load(project) {
+    let (source, key) = source::parse_project(project);
+    // Modrinth's version list is unfiltered, so it is the same answer for every target. A
+    // CurseForge list was narrowed to one, and caching that under the project alone would make a
+    // later lock for another Minecraft version look like "no version supports this".
+    let cache_key = match (source, target) {
+        (SourceId::CurseForge, Some(target)) => format!(
+            "{key}@{}-{}",
+            scope_part(&target.minecraft),
+            scope_part(&target.loader)
+        ),
+        _ => key.clone(),
+    };
+    if let Some(hit) = cache.load(source, &cache_key) {
         return Ok(hit);
     }
-    let proj = modrinth::get_project(dl, project).await?;
-    // Unfiltered on purpose: the resolver needs every version to answer "what does this support"
-    // and "what is the newest supported version" in its diagnostics.
-    let versions = modrinth::get_versions(dl, &proj.id, "", "", &proj.project_type).await?;
-    let entry = CachedProject::from_parts(&proj, versions);
-    if let Err(e) = cache.store(&entry) {
+    let entry = match source {
+        SourceId::Modrinth => {
+            let proj = modrinth::get_project(dl, &key).await?;
+            // Unfiltered on purpose: the resolver needs every version to answer "what does this
+            // support" and "what is the newest supported version" in its diagnostics.
+            let versions = modrinth::get_versions(dl, &proj.id, "", "", &proj.project_type).await?;
+            CachedProject::from_parts(&proj, versions)
+        }
+        SourceId::CurseForge => crate::mc::curseforge::project_meta(dl, &key, target).await?,
+    };
+    if let Err(e) = cache.store(source, &cache_key, &entry) {
         crate::util::warn(format!(
             "could not cache index metadata for {}: {e:#}",
-            proj.slug
+            entry.slug
         ));
     }
     Ok(entry)
+}
+
+/// A target part safe to put in a file name.
+fn scope_part(value: &str) -> String {
+    crate::util::safe_file_name(value).unwrap_or_else(|| "unknown".to_string())
 }
 
 /// Registered candidates whose jar we would have to read to judge them.
@@ -534,7 +578,7 @@ pub async fn solve(
         if !missing.is_empty() {
             let mut fetched = 0usize;
             for project in missing {
-                match project_meta(dl, cache, &project).await {
+                match project_meta(dl, cache, &project, Some(target)).await {
                     Ok(entry) => {
                         index.insert(entry);
                         fetched += 1;
@@ -1023,17 +1067,61 @@ mod tests {
         let entry = CachedProject::from_parts(&project(), vec![version("0.6", "release", "")]);
 
         let fresh = MetadataCache::with_dir(&tmp, Duration::from_secs(3600));
-        fresh.store(&entry).unwrap();
-        assert!(fresh.load("sodium").is_some());
+        fresh
+            .store(SourceId::Modrinth, "sodium", &entry)
+            .unwrap();
+        assert!(fresh.load(SourceId::Modrinth, "sodium").is_some());
 
         // A zero TTL stands in for "the facts are too old to trust" without sleeping an hour.
         let stale = MetadataCache::with_dir(&tmp, Duration::ZERO);
         assert!(
-            stale.load("sodium").is_none(),
+            stale.load(SourceId::Modrinth, "sodium").is_none(),
             "expired facts must be refetched"
         );
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn two_registries_can_hold_the_same_slug_without_shadowing_each_other() {
+        let mut index = RegistryIndex::default();
+        index.insert(CachedProject::from_parts(
+            &project(),
+            vec![version("0.6", "release", "")],
+        ));
+        // CurseForge has a `jei` and so does Modrinth; the keys have to keep them apart.
+        let mut modrinth_jei = project();
+        modrinth_jei.id = "mrjei-id".to_string();
+        modrinth_jei.slug = "jei".to_string();
+        index.insert(CachedProject::from_parts(
+            &modrinth_jei,
+            vec![version("19.0", "release", "")],
+        ));
+        let mut cf_jei = project();
+        cf_jei.id = "cf:238222".to_string();
+        cf_jei.slug = "jei".to_string();
+        index.insert(CachedProject::from_parts(
+            &cf_jei,
+            vec![version("19.21", "release", "")],
+        ));
+
+        // A bare key is the default registry, and nothing else.
+        match index.lookup("jei") {
+            Known::Project { candidates, .. } => {
+                assert_eq!(candidates[0].project, "mrjei-id", "the bare slug is Modrinth's")
+            }
+            Known::Unindexed => panic!("a bare slug must still resolve"),
+        }
+        // A CurseForge key answers to its id and its qualified slug, and to nothing unqualified.
+        for key in ["cf:jei", "cf:238222"] {
+            match index.lookup(key) {
+                Known::Project { candidates, .. } => assert_eq!(
+                    candidates[0].project, "cf:238222",
+                    "{key} must reach the CurseForge project"
+                ),
+                Known::Unindexed => panic!("{key} must resolve"),
+            }
+        }
     }
 
     #[test]

@@ -148,6 +148,37 @@ mcv add ./my-custom-mod.jar
 mcv add iris --type shader
 ```
 
+### Where a project comes from
+
+A dependency key names its registry. A bare key (`sodium`, `AANobbMI`) is Modrinth, and anything
+else carries a prefix — CurseForge is `cf:<id>` or `cf:<slug>`:
+
+```bash
+mcv add cf:jei                      # by slug, or cf:238222 by id
+```
+
+```toml
+[dependencies]
+"cf:jei" = "*"                      # quoted: TOML bare keys cannot hold a colon
+sodium = "*"
+```
+
+CurseForge is read through whichever route this installation has:
+
+- **its own API** when `mcv config set curseforge-key <key>` has been run: the only route that can
+turn a file fingerprint into a project, and the only one with the full 10k pagination.
+- **the community mirror** (`mod.mcimirror.top`) with no key: projects, files, SHA-1/MD5 hashes,
+murmur2 fingerprints, dependency edges and `downloadUrl` all come back, but there is no fingerprint
+*lookup* endpoint, so a jar whose file id you do not already know cannot be identified that way.
+- `mcv doctor` prints which route is in use and what it cannot answer, because a refusal is usually
+explained by it.
+
+Two limitations worth knowing before they surprise you: CurseForge publishes no version *number*, so
+a requirement is matched against the file's display name (`19.51.0.418 for Fabric 1.21.1`), which is
+what a pack manifest calls it too; and a file whose author disabled third-party distribution locks
+with an empty URL, so `mcv lock` can record it and `mcv sync` will say it cannot fetch it. Downloads
+always stay pointed at the official CDN, never through the mirror's bandwidth.
+
 ---
 
 ## mcv remove

@@ -1,4 +1,5 @@
 pub mod assets;
+pub mod curseforge;
 pub mod fabric;
 pub mod index;
 pub mod jarfacts;

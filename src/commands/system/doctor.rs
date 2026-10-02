@@ -4,6 +4,7 @@ use crate::core::config::Config;
 use crate::core::instance::Instance;
 use crate::core::lock::Lock;
 use crate::mc::source::{Route, SourceId};
+use crate::net::download::CurseForgeAccess;
 
 /// Which registry routes this install can use, and what each of them can answer.
 ///
@@ -17,11 +18,10 @@ fn sources_line(cfg: &Config) -> String {    let mut parts = Vec::new();
             // Modrinth is read from its own API; the configured download mirror (bmclapi and
             // friends) rewrites artifacts, not metadata.
             SourceId::Modrinth => Route::Official,
-            // With no key of its own, CurseForge is only reachable through the mirror.
-            SourceId::CurseForge => match cfg.curseforge_key.is_empty() {
-                true => Route::Mirror,
-                false => Route::Official,
-            },
+            // Which route CurseForge is read through is decided in one place, and this is asking
+            // that place rather than re-deriving it: a report that guesses how the client works is
+            // worse than no report.
+            SourceId::CurseForge => CurseForgeAccess::from_config(cfg).route,
         };
         let caps = source.capabilities(route);
         let mut notes = Vec::new();

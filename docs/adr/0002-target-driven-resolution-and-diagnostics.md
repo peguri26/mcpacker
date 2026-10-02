@@ -71,12 +71,14 @@ output as a plan plus a diagnostic report, mirroring the `SyncPlan` split from A
    `version_id` on 1 of 33 edges; on CurseForge 37% of sampled mods forbid third-party
    distribution (see `docs/research/mc-package-management-landscape.md` §7).
 7. **The lock records the solve inputs** (target mc/loader, prerelease policy, `--exclude-newer`
-   cutoff, source), each entry's `version_number`, **and which source answered** (official API, mirror, cfwidget) —
-   mirrors differ in freshness and coverage, so two machines configured differently must not
-   silently produce different resolutions. This is how a locked set can be re-checked offline and
-   reproduced later. The lock is *universal*: instance side is a marker (`LockedMod.side`) applied
-   by `sync`, not a solve constraint, so one lock serves client and server (uv's universal
-   resolution).
+   cutoff), each entry's `version_number`, and **which registry each entry came from** — the project
+   key carries it, so a CurseForge `jei` and a Modrinth `jei` are never the same entry. The *route*
+   (a registry's own API or a community mirror) is reported by `mcv doctor` rather than locked: it
+   changes how fresh an answer is, not which project it names, and writing it into every lock would
+   make an installation's configuration look like part of the resolution. This is how a locked set
+   can be re-checked offline and reproduced later. The lock is *universal*: instance side is a marker
+   (`LockedMod.side`) applied by `sync`, not a solve constraint, so one lock serves client and server
+   (uv's universal resolution).
 8. **A project key names its registry, and a route declares what it can answer.** A key from the
    default registry stays bare (`sodium`, `AANobbMI`) and a key from any other carries its prefix
    (`cf:238222`), so every existing lock keeps its meaning and only the non-default case is marked.
@@ -88,7 +90,9 @@ output as a plan plus a diagnostic report, mirroring the `SyncPlan` split from A
    are never extracted, borrowed or bundled: a route that needs one is simply not used until the
    user supplies their own. The identity layer follows the same rule: where a route supports
    `hash_lookup`, a file's hash names the project it belongs to, which is how a jar downloaded by
-   hand stops being an opaque file.
+   hand stops being an opaque file. CurseForge is read through the community mirror when no key is
+   configured, which is a courtesy rather than a right: requests carry mcv's own user agent, and
+   artifact downloads stay pointed at the official CDN so author revenue is not rerouted.
 9. **Non-goal:** promising that a resolution boots the game. Undeclarable conflicts (mixin,
    registry, load order, resource overrides) are reported as heuristics and curated rules, never as
    guarantees.

@@ -145,6 +145,14 @@ pub fn qualify(source: SourceId, key: &str) -> String {
     }
 }
 
+/// The canonical form of a key however it was written, for comparing a declaration with an entry.
+///
+/// Both sides have to agree on one spelling: `mr:sodium` and `sodium` are one project, and a lock
+/// entry answers to the same string its declaration used.
+pub fn canonical(spec: &str) -> String {
+    parse_project(spec).1
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -191,6 +199,14 @@ mod tests {
             assert_eq!(source, SourceId::Modrinth, "{spec}");
             assert_eq!(key, spec.trim(), "{spec}");
         }
+    }
+
+    #[test]
+    fn canonical_is_one_spelling_for_one_project() {
+        assert_eq!(canonical("sodium"), "sodium");
+        assert_eq!(canonical("mr:sodium"), "sodium");
+        assert_eq!(canonical("  cf:jei "), "cf:jei");
+        assert_eq!(canonical("cf:238222"), "cf:238222");
     }
 
     #[test]

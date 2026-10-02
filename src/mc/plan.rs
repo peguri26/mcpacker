@@ -226,7 +226,8 @@ pub fn lock_unverifiable(inst: &Instance, lock: &Lock) -> Option<String> {
         if requirement.is_empty() || requirement == "*" {
             continue;
         }
-        let entry = lock.mods.iter().find(|m| m.declared && m.names(slug));
+        let wanted = crate::mc::source::canonical(slug);
+        let entry = lock.mods.iter().find(|m| m.declared && m.key() == wanted);
         // A missing entry is a staleness problem, which the staleness check reports.
         let Some(entry) = entry else { continue };
         if entry.version_number.trim().is_empty() {
@@ -278,7 +279,8 @@ pub fn lock_staleness(inst: &Instance, lock: &Lock, request: &SolveRequest) -> O
     }
 
     for (slug, requirement) in &inst.dependencies {
-        let Some(entry) = lock.mods.iter().find(|m| m.declared && m.names(slug)) else {
+        let wanted = crate::mc::source::canonical(slug);
+        let Some(entry) = lock.mods.iter().find(|m| m.declared && m.key() == wanted) else {
             return Some(format!("{slug} is declared in mcv.toml but not locked"));
         };
         let requirement = requirement.trim();
@@ -294,11 +296,14 @@ pub fn lock_staleness(inst: &Instance, lock: &Lock, request: &SolveRequest) -> O
         }
     }
 
-    if let Some(extra) = lock.mods.iter().find(|m| {
-        m.declared
-            && !inst.dependencies.contains_key(&m.slug)
-            && !inst.dependencies.contains_key(&m.project_id)
-    }) {
+    // Both sides are compared in one spelling: a declaration written `mr:sodium` and an entry whose
+    // key is a CurseForge one must not be mistaken for each other just because one is unprefixed.
+    let declared: std::collections::HashSet<String> = inst
+        .dependencies
+        .keys()
+        .map(|key| crate::mc::source::canonical(key))
+        .collect();
+    if let Some(extra) = lock.mods.iter().find(|m| m.declared && !declared.contains(&m.key())) {
         return Some(format!(
             "{} is locked as declared but is no longer in mcv.toml",
             extra.slug
