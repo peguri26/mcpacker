@@ -50,10 +50,18 @@ pub fn jar_cache_dir() -> PathBuf {
     cache_dir().join("jars")
 }
 
+/// <dir>/<sha1>.jar — the blob layout the resolver's cache and `sync` both read.
+///
+/// One definition on purpose: if the sanitisation changed in only one of them, `sync` would stop
+/// recognising the jars a resolution had already downloaded and silently fetch them again.
+pub fn jar_blob_path(dir: &std::path::Path, sha1: &str) -> PathBuf {
+    let file = crate::util::safe_file_name(sha1).unwrap_or_else(|| "invalid".to_string());
+    dir.join(format!("{file}.jar"))
+}
+
 /// cache/jars/<sha1>.jar — the SHA-1 is remote data, so it is sanitised like any other.
 pub fn jar_cache_path(sha1: &str) -> PathBuf {
-    let file = crate::util::safe_file_name(sha1).unwrap_or_else(|| "invalid".to_string());
-    jar_cache_dir().join(format!("{file}.jar"))
+    jar_blob_path(&jar_cache_dir(), sha1)
 }
 
 pub fn versions_dir() -> PathBuf {
@@ -212,5 +220,9 @@ mod tests {
         let escape = jar_cache_path("../../../../etc/passwd");
         assert!(escape.starts_with(jar_cache_dir()), "{}", escape.display());
         assert!(!escape.to_string_lossy().contains(".."));
+
+        // One layout, wherever it is rooted: sync reads the resolver's blobs through this path.
+        let elsewhere = jar_blob_path(std::path::Path::new("/tmp/blobs"), "aabb");
+        assert_eq!(elsewhere, std::path::PathBuf::from("/tmp/blobs/aabb.jar"));
     }
 }

@@ -141,10 +141,13 @@ pub async fn run(
     } else {
         String::new()
     };
+    let reused_note = match report.reused {
+        0 => String::new(),
+        n => format!(", {n} reused from the resolver cache"),
+    };
     crate::util::info(format!(
-        "added mod '{slug}' ({} files downloaded, {} total active mods){del_note}",
+        "added mod '{slug}' ({} files downloaded{reused_note}, {} total active mods){del_note}",
         report.downloaded, report.target_mod_count
     ));
-
     Ok(())
 }

@@ -4,7 +4,7 @@
 //! It turns Modrinth metadata into [`Candidate`]s, caches the per-project facts with a TTL, and
 //! drives the fetch → solve → fetch loop until the answer stops changing.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -463,13 +463,17 @@ impl Spent {
     ///
     /// A jar whose size the registry did not report is treated as free: refusing to read a version
     /// because its metadata omitted a number would hide exactly the conflicts this exists to find.
+    /// The charge afterwards uses the bytes actually transferred, so remote metadata being wrong or
+    /// absent can overshoot the cap by one file, never by more.
     fn affords(&self, size: u64, budget: &Budget) -> bool {
         self.jars < budget.jars && (size == 0 || self.bytes.saturating_add(size) <= budget.bytes)
     }
 
-    fn add(&mut self, size: u64) {
+    /// Charge one download that really happened. A read served from the cache costs neither a
+    /// slot nor a byte, because the budget counts traffic, not work.
+    fn add(&mut self, bytes: u64) {
         self.jars += 1;
-        self.bytes = self.bytes.saturating_add(size);
+        self.bytes = self.bytes.saturating_add(bytes);
     }
 }
 
@@ -519,7 +523,8 @@ pub async fn solve(
     // the diagnostic already says the index cannot read it.
     let mut unfetchable: BTreeSet<String> = BTreeSet::new();
     let mut spent = Spent::default();
-    let mut unread: Vec<(String, &'static str)> = Vec::new();
+    // SHA-1s whose download failed, so the caveat can say why instead of guessing.
+    let mut failed: BTreeSet<String> = BTreeSet::new();
 
     for _ in 0..MAX_ROUNDS {
         let missing: Vec<String> = unresolved_projects(&resolution, &index)
@@ -554,39 +559,42 @@ pub async fn solve(
             break;
         }
         if !budget.fetch {
-            unread.extend(unjudged.iter().map(|u| (u.label(), NO_FETCH)));
             break;
         }
-        let mut read = 0usize;
+        let mut reads = 0usize;
         for entry in unjudged {
-            let size = match spent.affords(entry.size, &budget) {
-                true => entry.size,
-                false => {
-                    unread.push((entry.label(), OVER_BUDGET));
-                    continue;
-                }
-            };
+            if !spent.affords(entry.size, &budget) {
+                continue;
+            }
             match read_candidate(dl, &entry, &mut index).await {
-                // Bytes that were already in the cache cost nothing to reuse.
-                Ok(downloaded) => {
-                    spent.add(if downloaded { size } else { 0 });
-                    read += 1;
+                Ok(transferred) => {
+                    // Bytes that were already in the cache cost nothing to reuse.
+                    if let Some(bytes) = transferred {
+                        spent.add(bytes);
+                    }
+                    reads += 1;
                 }
                 Err(e) => {
                     crate::util::warn(format!("could not read {}: {e:#}", entry.label()));
-                    unread.push((entry.label(), READ_FAILED));
+                    failed.insert(entry.sha1.clone());
                 }
             }
         }
         // Nothing was read this round, so another pass would read the same set and fail again.
-        if read == 0 {
+        if reads == 0 {
             break;
         }
         resolution = resolve(target, declared, current, &index)?;
     }
 
+    // Derived from the answer itself rather than accumulated while solving: a version that stays
+    // unread across rounds must be reported once, and a version a later attempt no longer selects
+    // must not be reported at all.
+    let unread = unread_candidates(&resolution, &index);
     if resolution.is_complete() && !unread.is_empty() {
-        resolution.diagnostics.push(unread_warning(&unread, budget));
+        resolution
+            .diagnostics
+            .extend(unread_warnings(&unread, &failed, budget));
     }
     Ok(resolution)
 }
@@ -620,10 +628,15 @@ fn unread_candidates(resolution: &Resolution, index: &RegistryIndex) -> Vec<Unre
 
 /// Download one candidate's jar to read what it declares, and remember it for the next resolve.
 ///
-async fn read_candidate(dl: &Downloader, entry: &Unread, index: &mut RegistryIndex) -> Result<bool> {
+/// Returns the bytes the network transferred, `None` when the blob cache already had them. The
+/// number is measured rather than assumed: it is what the budget is charged against.
+async fn read_candidate(
+    dl: &Downloader,
+    entry: &Unread,
+    index: &mut RegistryIndex,
+) -> Result<Option<u64>> {
     let path = paths::jar_cache_path(&entry.sha1);
-    let downloaded = !path.exists();
-    dl.download_to(&entry.url, &path, Some(&entry.sha1)).await?;
+    let transferred = dl.download_to(&entry.url, &path, Some(&entry.sha1)).await?;
     let facts = jarfacts::read_cached(&entry.sha1, &path)?;
     index.insert_installed(InstalledArtifact {
         sha1: entry.sha1.clone(),
@@ -631,36 +644,53 @@ async fn read_candidate(dl: &Downloader, entry: &Unread, index: &mut RegistryInd
         slug: entry.slug.clone(),
         facts,
     });
-    Ok(downloaded)
+    Ok(match transferred {
+        0 => None,
+        bytes => Some(bytes),
+    })
 }
 
-/// One caveat instead of one per version.
+/// One caveat per reason, naming every version that went unread.
 ///
 /// A resolution that did not read its own selections can still be the best answer available, but it
 /// must not look like a verified one: what these versions declare about each other is unknown, and
-/// unknown is not the same as fine.
-fn unread_warning(unread: &[(String, &'static str)], budget: Budget) -> Diagnostic {
-    let shown: Vec<String> = unread.iter().take(3).map(|(label, _)| label.clone()).collect();
-    let rest = unread.len().saturating_sub(shown.len());
-    let mut what = shown.join(", ");
-    if rest > 0 {
-        what.push_str(&format!(" and {rest} more"));
+/// unknown is not the same as fine. Every version is named for that reason — a truncated list would
+/// leave the reader unable to tell which of their mods is the unverified one. Grouping by reason
+/// keeps the worst case at three lines.
+fn unread_warnings(
+    unread: &[Unread],
+    failed: &BTreeSet<String>,
+    budget: Budget,
+) -> Vec<Diagnostic> {
+    let mut by_reason: BTreeMap<&'static str, Vec<String>> = BTreeMap::new();
+    for entry in unread {
+        let reason = match failed.contains(&entry.sha1) {
+            true => READ_FAILED,
+            false => match budget.fetch {
+                true => OVER_BUDGET,
+                false => NO_FETCH,
+            },
+        };
+        by_reason.entry(reason).or_default().push(entry.label());
     }
-    let reason = unread.first().map(|(_, r)| *r).unwrap_or("");
-    Diagnostic {
-        severity: Severity::Warning,
-        kind: DiagnosticKind::UnjudgedVersion,
-        project: String::new(),
-        required_by: Vec::new(),
-        message: format!(
-            "{} selected version(s) were not read ({reason}), so conflicts they declare are not visible: {what}",
-            unread.len()
-        ),
-        fix: match budget.fetch {
-            true => None,
-            false => Some("re-run without --no-fetch to read them".to_string()),
-        },
-    }
+    by_reason
+        .into_iter()
+        .map(|(reason, labels)| Diagnostic {
+            severity: Severity::Warning,
+            kind: DiagnosticKind::UnjudgedVersion,
+            project: String::new(),
+            required_by: Vec::new(),
+            message: format!(
+                "{} selected version(s) were not read ({reason}), so conflicts they declare are not visible: {}",
+                labels.len(),
+                labels.join(", ")
+            ),
+            fix: match budget.fetch {
+                true => None,
+                false => Some("re-run without --no-fetch to read them".to_string()),
+            },
+        })
+        .collect()
 }
 
 /// Projects a resolution could not answer only because the index has never seen them.
@@ -869,35 +899,70 @@ mod tests {
     }
 
     #[test]
-    fn the_unread_caveat_names_what_it_could_not_check() {
-        let unread: Vec<(String, &'static str)> = [
-            "sodium 0.9",
-            "iris 1.8.8",
-            "lithium 0.14",
-            "modmenu 11",
+    fn the_unread_caveat_names_every_version_it_could_not_check() {
+        let unread: Vec<Unread> = [
+            ("sodium 0.9", "s1"),
+            ("iris 1.8.8", "i1"),
+            ("lithium 0.14", "l1"),
+            ("modmenu 11", "m1"),
         ]
         .iter()
-        .map(|label| (label.to_string(), OVER_BUDGET))
+        .map(|(label, sha1)| unread_entry(label, sha1))
         .collect();
+        let mut failed = BTreeSet::new();
+        failed.insert("m1".to_string());
 
-        let warning = unread_warning(&unread, Budget::default());
-
-        assert_eq!(warning.severity, Severity::Warning, "unknown is not fine");
+        // Every version is named: a truncated list would leave the reader unable to tell which of
+        // their mods is the unverified one.
+        let warnings = unread_warnings(&unread, &failed, Budget::default());
+        assert_eq!(warnings.len(), 2, "one line per reason: {warnings:?}");
+        let budget = warnings
+            .iter()
+            .find(|d| d.message.contains("fetch budget"))
+            .expect("the ones nobody tried");
         assert!(
-            warning.message.contains("4 selected version(s)"),
+            budget.message.contains("sodium 0.9")
+                && budget.message.contains("iris 1.8.8")
+                && budget.message.contains("lithium 0.14"),
             "{}",
-            warning.message
+            budget.message
         );
-        assert!(warning.message.contains("and 1 more"), "{}", warning.message);
-        assert!(warning.message.contains("the fetch budget"), "{}", warning.message);
-        assert!(warning.fix.is_none(), "the budget is ours, not the user's fault");
-
-        let off = unread_warning(&unread, Budget::cached_only());
+        assert!(!budget.message.contains("modmenu"), "{}", budget.message);
+        assert!(budget.fix.is_none(), "the budget is ours to pick");
+        let download = warnings
+            .iter()
+            .find(|d| d.message.contains("download failed"))
+            .expect("the one that failed");
+        assert!(download.message.contains("modmenu 11"), "{}", download.message);
         assert!(
-            off.fix.as_deref().unwrap_or_default().contains("--no-fetch"),
-            "the way out is the flag the user set: {:?}",
-            off.fix
+            warnings.iter().all(|d| d.severity == Severity::Warning),
+            "unknown is not fine"
         );
+
+        let off = unread_warnings(&unread, &BTreeSet::new(), Budget::cached_only());
+        assert_eq!(off.len(), 1, "one reason, one line");
+        assert_eq!(off[0].message.matches("0.9").count(), 1);
+        assert!(
+            off[0]
+                .fix
+                .as_deref()
+                .unwrap_or_default()
+                .contains("--no-fetch"),
+            "the way out is the flag the user set: {:?}",
+            off[0].fix
+        );
+    }
+
+    fn unread_entry(label: &str, sha1: &str) -> Unread {
+        let mut parts = label.split(' ');
+        Unread {
+            slug: parts.next().unwrap_or_default().to_string(),
+            project: String::new(),
+            version: parts.next().unwrap_or_default().to_string(),
+            sha1: sha1.to_string(),
+            url: format!("https://cdn.example/{sha1}.jar"),
+            size: 1024,
+        }
     }
 
     fn locked(slug: &str, sha1: &str, path: &str, url: &str) -> crate::core::lock::LockedMod {

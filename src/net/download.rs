@@ -84,17 +84,22 @@ impl Downloader {
     }
 
     /// 下载到 dest；已存在且 sha1 正确则跳过；失败重试一次
+    ///
+    /// Returns the bytes actually transferred, 0 when the file was already there and correct.
+    /// A caller that budgets its traffic gets a measured number rather than a claimed one: the
+    /// registry's idea of a file's size is remote metadata, and a corrupt cached file is
+    /// re-fetched here without anyone being able to guess that from the outside.
     pub async fn download_to(
         &self,
         url: &str,
         dest: &Path,
         expected_sha1: Option<&str>,
-    ) -> Result<()> {
+    ) -> Result<u64> {
         if dest.exists() {
             match expected_sha1 {
-                Some(sha) if util::sha1_file(dest)? == sha => return Ok(()),
+                Some(sha) if util::sha1_file(dest)? == sha => return Ok(0),
                 Some(_) => {} // sha1 不符：文件损坏，重新下载
-                None => return Ok(()),
+                None => return Ok(0),
             }
         }
         if let Some(parent) = dest.parent() {
@@ -109,9 +114,10 @@ impl Downloader {
             }
             match self.fetch(url, expected_sha1).await {
                 Ok(bytes) => {
+                    let written = bytes.len() as u64;
                     tokio::fs::write(&tmp, &bytes).await?;
                     tokio::fs::rename(&tmp, dest).await?;
-                    return Ok(());
+                    return Ok(written);
                 }
                 Err(e) => {
                     let _ = tokio::fs::remove_file(&tmp).await;
@@ -142,7 +148,7 @@ impl Downloader {
         let mut errors = Vec::new();
         for (url, r) in results {
             match r {
-                Ok(()) => done += 1,
+                Ok(_) => done += 1,
                 Err(e) => errors.push(format!("{url}: {e:#}")),
             }
         }

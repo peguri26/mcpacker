@@ -97,8 +97,12 @@ pub async fn run(check: bool, target: Option<&str>, json: bool) -> Result<()> {
     } else {
         String::new()
     };
+    let reused_note = match report.reused {
+        0 => String::new(),
+        n => format!(", {n} reused from the resolver cache"),
+    };
     crate::util::info(format!(
-        "updated mods: locked {} total active mods ({} files downloaded){del_note}",
+        "updated mods: locked {} total active mods ({} files downloaded{reused_note}){del_note}",
         report.target_mod_count, report.downloaded
     ));
     Ok(())

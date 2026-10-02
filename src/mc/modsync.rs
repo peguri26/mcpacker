@@ -92,7 +92,10 @@ pub struct SyncPlan {
 /// Execution summary returned by ModSync::apply
 #[derive(Debug, Clone, Default)]
 pub struct SyncReport {
+    /// Files fetched over the network.
     pub downloaded: usize,
+    /// Files copied out of the resolver's blob cache instead of being fetched.
+    pub reused: usize,
     pub deleted: usize,
     pub target_mod_count: usize,
     pub filtered_client_mods: usize,
@@ -114,7 +117,7 @@ impl ModSync {
                 .sha1
                 .as_deref()
                 .filter(|sha1| !sha1.trim().is_empty())
-                .map(|sha1| blobs.join(format!("{}.jar", crate::util::safe_file_name(sha1).unwrap_or_else(|| "invalid".to_string()))));
+                .map(|sha1| crate::core::paths::jar_blob_path(blobs, sha1));
             let copied = match &blob {
                 Some(blob) if blob.exists() => {
                     if let Some(parent) = job.dest.parent()
@@ -124,9 +127,10 @@ impl ModSync {
                     }
                     match std::fs::copy(blob, &job.dest) {
                         Ok(_) => {
-                            let ok = util::sha1_file(&job.dest)
-                                .map(|got| got == job.sha1.clone().unwrap_or_default())
-                                .unwrap_or(false);
+                            let ok = match (util::sha1_file(&job.dest), job.sha1.as_deref()) {
+                                (Ok(got), Some(want)) => got == want,
+                                _ => false,
+                            };
                             if !ok {
                                 // Never leave a half-trusted file where a download would look
                                 // like it succeeded.
@@ -370,10 +374,12 @@ impl ModSync {
     /// deletion and the new one for download, so deleting first meant one failed transfer left
     /// the instance with neither jar while the lock still described the old one.
     pub async fn apply(dl: &Downloader, dir: &Path, plan: &SyncPlan) -> Result<SyncReport> {
+        let mut reused = 0usize;
         let mut downloaded = 0usize;
         if !plan.to_download.is_empty() {
-            let (reused, jobs) =
+            let (copied, jobs) =
                 Self::reuse_cached_jars(&crate::core::paths::jar_cache_dir(), &plan.to_download);
+            reused = copied;
             if reused > 0 {
                 util::info(format!(
                     "reused {reused} mod file(s) already downloaded while resolving"
@@ -385,7 +391,7 @@ impl ModSync {
                     jobs.len()
                 ));
             }
-            downloaded = reused + dl.download_many(jobs).await?;
+            downloaded = dl.download_many(jobs).await?;
         }
 
         let mut deleted = 0usize;
@@ -413,6 +419,7 @@ impl ModSync {
 
         Ok(SyncReport {
             downloaded,
+            reused,
             deleted,
             target_mod_count: plan.target_lock.mods.len(),
             filtered_client_mods: plan.filtered_client_mods,
