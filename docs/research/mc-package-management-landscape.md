@@ -66,6 +66,8 @@ Base：`https://api.curseforge.com`，认证 `x-api-key`（`console.curseforge.c
 **诊断半块 —— ModLint**（静态扫 `mods/` 或 `.mrpack`，读 jar 字节，不启动游戏）。它证明"读 jar 拿真约束"是可行的：
 
 > mcv 的 `doctor` 现在也走这条路（`src/mc/jarfacts.rs`），已覆盖 `missing-dependency`、`version-range-violation`（分别用 fabric-loader 谓词与 maven 区间求值）、`wrong-loader`、`duplicate-mod-id`（只算顶层 mod；Fabric 的嵌套模块是正常去重）、`declared-incompatibility` 与侧别；**尚未**做 mixin-overlap、resource-override、bundled-library-clash、access-widener 与 curated masterlist。
+>
+> **2026-10 实测：`mixin-overlap` 不能从 mixin 配置算，已明确不做**（除非将来愿意写 class 解析器）。理由：mixin 配置里只有 `package` + mixin *类名*，真正的目标类在编译后的 `@Mixin(...)` 注解里；把它当成目标会得到大量假热度——在一个 10 mod 的真实实例上，“fabric-api 与 modmenu 共享 47 个类”全部是 Fabric API 自己的 mixin 类（mod 混入其它 mod 的 mixin 是常态），既真又无用；即便改成只比 `net.minecraft.*`， “两个 mod 都 patch 同一个热门类” 也几乎对每对 mod 成立。ModLint 之所以能做，是因为它用 ASM 读注入注解并限定在 `@Overwrite/@Redirect/...` 这些真正会打架的注入点上——那是一个 class 解析器的工程量，而信号仍然只能事后解释，不值得在当前阶段做。
 
 | finding | 说明 |
 |---|---|
