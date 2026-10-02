@@ -116,8 +116,10 @@ mod tests {
         inst.dependencies
             .insert("sodium".to_string(), "*".to_string());
 
-        inst.save(&dir).unwrap();
-        let text = std::fs::read_to_string(instance_file(&dir)).unwrap();
+        // Written through the serializer rather than `Instance::save`, which would also register
+        // this temporary directory in the user's real `~/.mcv/instances.toml` and leave it there.
+        let text = toml::to_string_pretty(&inst).unwrap();
+        fs::write(instance_file(&dir), &text).unwrap();
         assert!(text.contains("\"cf:jei\""), "a colon needs quoting: {text}");
 
         let back = Instance::load(&dir).unwrap();

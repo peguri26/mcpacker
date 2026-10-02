@@ -767,12 +767,15 @@ impl<'a> Solver<'a> {
                         ),
                         "refresh the index, or provide the file by hand".to_string(),
                     ),
+                    // A registry that is not the default one always has a route; being unindexed
+                    // means the lookup did not answer, so say that rather than blaming a
+                    // configuration the user may well have set up correctly.
                     source => (
                         format!(
-                            "{canonical} is not in the index: {} is not configured",
+                            "{canonical} could not be read from {} (the lookup failed, or no such project exists)",
                             source.as_str()
                         ),
-                        "run 'mcv doctor' to see which registry routes this install can use"
+                        "check the key, or run 'mcv doctor' to see which registry routes this install can use"
                             .to_string(),
                     ),
                 };

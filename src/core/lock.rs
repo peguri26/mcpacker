@@ -79,7 +79,7 @@ fn default_both() -> String {
 }
 
 impl LockedMod {
-    /// The key this entry answers to, in the same form a declaration and a dependency edge use.
+    /// The key this entry is primarily known by: the qualified slug.
     ///
     /// The bare slug stops being an answer once two registries can hold the same slug: a CurseForge
     /// `jei` and a Modrinth `jei` are different projects, and only the qualified key says which one
@@ -91,6 +91,23 @@ impl LockedMod {
             true => self.project_id.clone(),
             false => crate::mc::source::qualify(source, &self.slug),
         }
+    }
+
+    /// Every spelling a declaration may legitimately use for this entry.
+    ///
+    /// A declaration may name a project by its slug (`sodium`) or its project id (`AANobbMI`), and
+    /// for a non-default registry either carries the prefix. Comparing a declaration against the
+    /// whole set is what lets `lock --check` work without knowing which spelling the user chose —
+    /// while still refusing to let a CurseForge `jei` answer to the bare `jei`, which is Modrinth's.
+    pub fn keys(&self) -> Vec<String> {
+        let mut keys = Vec::new();
+        if !self.slug.trim().is_empty() {
+            keys.push(self.key());
+        }
+        if !self.project_id.trim().is_empty() {
+            keys.push(crate::mc::source::canonical(&self.project_id));
+        }
+        keys
     }
 
     /// Does this entry describe `name`, given its slug or its project id?
@@ -206,7 +223,7 @@ mod tests {
     }
 
     #[test]
-    fn an_entry_answers_to_its_qualified_key() {
+    fn an_entry_answers_to_every_spelling_a_declaration_may_use() {
         // Two registries can both publish a `jei`, and a declaration answers for exactly one of
         // them: the bare slug is the default registry's, so the other one has to be qualified.
         assert_eq!(entry("sodium", "AANobbMI").key(), "sodium");
@@ -223,5 +240,26 @@ mod tests {
         assert!(cf.names("jei"));
         assert!(cf.names("cf:238222"));
         assert!(!cf.names("cf:jei"), "only the key carries the registry");
+    }
+
+    #[test]
+    fn a_declaration_may_use_a_slug_or_a_project_id() {
+        // Both spellings are documented and accepted by the index, so a lock entry has to answer to
+        // both — otherwise `lock --check` calls a lock stale immediately after writing it.
+        let mut sodium = entry("sodium", "AANobbMI");
+        assert_eq!(sodium.keys(), vec!["sodium", "AANobbMI"]);
+
+        let mut cf = entry("jei", "cf:238222");
+        assert_eq!(cf.keys(), vec!["cf:jei", "cf:238222"]);
+        assert!(
+            !cf.keys().contains(&"jei".to_string()),
+            "the bare slug belongs to whichever registry is the default"
+        );
+
+        // An entry with nothing but an id still has a spelling.
+        sodium.slug = String::new();
+        assert_eq!(sodium.keys(), vec!["AANobbMI"]);
+        cf.slug = String::new();
+        assert_eq!(cf.keys(), vec!["cf:238222"]);
     }
 }

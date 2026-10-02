@@ -91,12 +91,14 @@ struct File {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct FingerprintMatches {
     #[serde(default)]
     exact_matches: Vec<FileMatch>,
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct FileMatch {
     #[serde(default)]
     file: Option<File>,
@@ -185,17 +187,29 @@ pub(crate) async fn identify_by_bytes(
             "CurseForge cannot look up a file by hash on the mirror route (set a key with 'mcv config set curseforge-key')"
         );
     }
-    // The API's schema is a 32-bit signed integer, so that is the spelling it is given.
-    let fingerprint = i64::from(murmur2(data) as i32);
-    let body = serde_json::json!({ "fingerprints": [fingerprint] });
+    // The API's schema is a 32-bit signed integer, so that is the spelling it is given. The hash is
+    // computed once: it is only re-checked against the answer, not recomputed per candidate.
+    let hash = murmur2(data);
+    let body = serde_json::json!({ "fingerprints": [i64::from(hash as i32)] });
     let matches: FingerprintMatches = post(dl, "/fingerprints", &body).await?;
-    for file in matches.exact_matches.iter().filter_map(|found| found.file.as_ref()) {
-        // Two independent checks, because this path has no live coverage here: the file's own
-        // fingerprint says the API agrees with how we computed it (catching a signed/unsigned
-        // convention that is wrong), and its SHA-1 says we are looking at our bytes.
-        if file.file_fingerprint != 0 && !fingerprint_matches(file.file_fingerprint, murmur2(data)) {
+    Ok(best_match(&matches, hash, sha1).and_then(|file| version_of(file.mod_id, file)))
+}
+
+/// The first returned file that survives both checks.
+///
+/// Two independent ones, because this path has no live coverage here: the file's own fingerprint
+/// says the API agrees with how we computed it (catching a signed/unsigned convention that is
+/// wrong, or an answer about some other request), and its SHA-1 says we are looking at our bytes.
+/// "Exact match" is the endpoint's claim; these are what make the claim checkable. A file that
+/// names no project is not an identity either — `cf:0` would attach its edges to nothing.
+fn best_match<'a>(matches: &'a FingerprintMatches, hash: u32, sha1: &str) -> Option<&'a File> {
+    for file in matches.exact_matches.iter().filter_map(|f| f.file.as_ref()) {
+        if file.mod_id == 0 || file.id == 0 {
+            continue;
+        }
+        if file.file_fingerprint != 0 && !fingerprint_matches(file.file_fingerprint, hash) {
             crate::util::warn(format!(
-                "CurseForge returned file {} for fingerprint {fingerprint}, but reports its fingerprint as {}; ignoring it",
+                "CurseForge returned file {} for fingerprint {hash}, but reports its fingerprint as {}; ignoring it",
                 file.id, file.file_fingerprint
             ));
             continue;
@@ -207,9 +221,9 @@ pub(crate) async fn identify_by_bytes(
             ));
             continue;
         }
-        return Ok(version_of(file.mod_id, file));
+        return Some(file);
     }
-    Ok(None)
+    None
 }
 
 /// Whether a fingerprint match carries the same bytes we hashed.
@@ -706,6 +720,50 @@ mod tests {
         assert!(
             version.files[0].hashes.contains_key("sha1"),
             "a file for the right game version but the wrong loader is still a candidate"
+        );
+    }
+
+    #[test]
+    fn a_fingerprint_answer_is_parsed_and_checked_before_it_is_trusted() {
+        // The response nests the matches under `data.exactMatches`; a snake_case field name here
+        // deserializes into an empty list, which would make the whole lookup silently answer
+        // "nothing matched" for every file. This test exists because that is exactly what happened.
+        let sha = "838b7c00daa5ca1c28bca275e088f0898c851f43";
+        let payload = serde_json::json!({
+            "data": {
+                "exactMatches": [{
+                    "id": 238222,
+                    "file": {
+                        "id": 9027820,
+                        "modId": 238222,
+                        "displayName": "jei-1.21.1-fabric-19.51.0.418",
+                        "fileName": "jei-1.21.1-fabric-19.51.0.418.jar",
+                        "hashes": [{"value": sha, "algo": 1}],
+                        "fileFingerprint": 1968017924,
+                        "gameVersions": ["1.21.1", "Fabric"]
+                    }
+                }]
+            }
+        })
+        .to_string();
+        // Parsed the way `post` parses it: through the envelope, since `exactMatches` lives under
+        // `data`. Reading the outer object as the inner type is itself a way to get an empty list.
+        let envelope: Envelope<FingerprintMatches> = serde_json::from_str(&payload).unwrap();
+        let matches = envelope.data;
+        assert_eq!(matches.exact_matches.len(), 1, "exactMatches must deserialize");
+
+        let file = best_match(&matches, 1968017924, sha).expect("a verified match is accepted");
+        assert_eq!(version_of(file.mod_id, file).unwrap().project_id, "cf:238222");
+
+        // A different fingerprint, a different hash, or no project at all: each is a reason to
+        // keep looking rather than to rename the user's jar.
+        assert!(best_match(&matches, 1, sha).is_none());
+        assert!(best_match(&matches, 1968017924, "some-other-hash").is_none());
+        let nameless = payload.replace("\"modId\":238222", "\"modId\":0");
+        let nameless: Envelope<FingerprintMatches> = serde_json::from_str(&nameless).unwrap();
+        assert!(
+            best_match(&nameless.data, 1968017924, sha).is_none(),
+            "a file that names no project is not an identity"
         );
     }
 

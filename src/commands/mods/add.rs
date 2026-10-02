@@ -26,6 +26,19 @@ struct LocalJar {
     identified: Option<(index::CachedProject, modrinth::Version)>,
 }
 
+/// How a registry answered a question about these bytes.
+///
+/// Three values, not two: a lookup that *failed* is not the same as a registry saying it has never
+/// seen the file, and the summary the user reads must not turn the first into the second.
+enum Identified {
+    /// A registry claims these bytes, and this is the version they are.
+    Claimed(Box<(index::CachedProject, modrinth::Version)>),
+    /// Every registry that could answer was asked, and none of them knows the file.
+    Unclaimed,
+    /// At least one lookup failed, so nobody has established that the file is unknown.
+    Unknown,
+}
+
 pub async fn run(
     target: String,
     r#type: Option<&str>,
@@ -53,14 +66,28 @@ pub async fn run(
         if no_fetch {
             util::info(format!("not identifying {}: --no-fetch", jar.filename));
         } else {
-            jar.identified = identify(&dl, &cache, jar, Some(&target_spec)).await;
-        }
-        // Nobody publishes these bytes: the lock entry is the only record of the file, and the
-        // dependency graph simply has a hole where it is.
-        if jar.identified.is_none() {
-            record_local(&dir, jar)?;
-            util::info(format!("added local file: {}", jar.filename));
-            return Ok(());
+            match identify(&dl, &cache, jar, Some(&target_spec)).await {
+                Identified::Claimed(pair) => jar.identified = Some(*pair),
+                // Nobody claims these bytes: the lock entry is the only record of the file, and
+                // the dependency graph simply has a hole where it is.
+                Identified::Unclaimed => {
+                    record_local(&dir, jar)?;
+                    util::info(format!(
+                        "added local file: {} (no registry claims these bytes)",
+                        jar.filename
+                    ));
+                    return Ok(());
+                }
+                // Saying "nobody publishes it" here would be a claim we cannot make.
+                Identified::Unknown => {
+                    record_local(&dir, jar)?;
+                    util::warn(format!(
+                        "added local file: {} (could not be identified: a lookup failed)",
+                        jar.filename
+                    ));
+                    return Ok(());
+                }
+            }
         }
     }
 
@@ -77,8 +104,15 @@ pub async fn run(
             .iter()
             .find(|m| !m.sha1.is_empty() && m.sha1 == jar.sha1)
     {
-        if existing.path != jar.subdir || existing.filename != jar.filename {
-            std::fs::remove_file(dir.join(&jar.subdir).join(&jar.filename)).ok();
+        if (existing.path != jar.subdir || existing.filename != jar.filename)
+            && let Err(e) = std::fs::remove_file(dir.join(&jar.subdir).join(&jar.filename))
+        {
+            // The message below says it is installed; leaving a second jar for one mod id behind
+            // would be the duplicate a loader complains about, so say what happened.
+            util::warn(format!(
+                "could not remove the duplicate {}: {e:#}",
+                jar.filename
+            ));
         }
         util::info(format!(
             "{} is already installed as {}",
@@ -105,8 +139,8 @@ pub async fn run(
             entry
         }
     };
-    // The declaration is written in the key a lock entry answers to, which for a non-default
-    // registry is the qualified one: `jei` alone means Modrinth, and this project is not that.
+    // What this project answers to in a declaration, which for a non-default registry is the
+    // qualified key: `jei` alone means Modrinth, and this project may not be that.
     let declared_key = crate::mc::source::qualify(
         crate::mc::source::parse_project(&project.project_id).0,
         &project.slug,
@@ -116,20 +150,16 @@ pub async fn run(
     let mut declared_inst = inst.clone();
     declared_inst
         .dependencies
-        .insert(declared_key, "*".to_string());
+        .insert(declared_key.clone(), "*".to_string());
 
-    let already_locked = lock.mods.iter().any(|m| m.names(&slug));
+    let already_locked = lock.mods.iter().any(|m| m.keys().contains(&declared_key));
 
     // The version the user handed over is the version to keep: showing it to the resolver as the
     // current lock is what stops the minimum-change rule from moving the project to whatever is
     // newest and leaving the file they chose as a superseded one.
     let mut solve_lock = lock.clone();
     if let Some(jar) = &local {
-        let version = &jar
-            .identified
-            .as_ref()
-            .expect("checked above")
-            .1;
+        let version = &jar.identified.as_ref().expect("checked above").1;
         if !fits_target(version, &target_spec) {
             util::warn(format!(
                 "{} is {} for {} / {}, which this instance ({} / {}) does not run; the resolution will pick another version",
@@ -141,6 +171,12 @@ pub async fn run(
                 target_spec.loader,
             ));
         }
+        // The bytes the user handed over are the version to keep, so an entry the lock already had
+        // for this project is replaced rather than joined: alongside it, the resolver would find
+        // the older one first and the file they chose would stay unowned.
+        solve_lock
+            .mods
+            .retain(|m| !m.keys().contains(&declared_key));
         solve_lock
             .mods
             .push(locked_from_version(&project, version, jar));
@@ -185,10 +221,21 @@ pub async fn run(
     // same thing when the project is not already declared — the entry must not claim to be
     // declared, or the next `lock --check` would call the lock stale. A project that *is* declared
     // stays declared: the user asked for it in `mcv.toml`, not for these particular bytes.
-    let local_new = local.as_ref().is_some_and(|_| !inst.dependencies.contains_key(&slug));
+    //
+    // "Already declared" is asked in the key a declaration is written under, which for a
+    // non-default registry is the qualified one: a Modrinth `jei` declaration says nothing about
+    // the CurseForge project of the same name.
+    let declared_keys: Vec<String> = inst
+        .dependencies
+        .keys()
+        .map(|key| crate::mc::source::canonical(key))
+        .collect();
+    let local_new = local
+        .as_ref()
+        .is_some_and(|_| !declared_keys.contains(&declared_key));
     let install_only = no_save || local_new;
     for m in &mut plan.mods {
-        if !m.names(&slug) {
+        if !m.keys().contains(&declared_key) {
             continue;
         }
         if install_only {
@@ -271,24 +318,35 @@ fn copy_local(dir: &Path, target: &str, r#type: Option<&str>) -> Result<Option<L
     }))
 }
 
-/// Ask a registry what these bytes are.
+/// Ask the registries what these bytes are.
 ///
-/// A miss is an answer, not a failure: nobody claiming a hash is normal for a jar built locally,
-/// and the honest response is to say so and keep the file as a local entry.
 async fn identify(
     dl: &Downloader,
     cache: &MetadataCache,
     jar: &LocalJar,
     target: Option<&Target>,
-) -> Option<(index::CachedProject, modrinth::Version)> {
+) -> Identified {
+    let mut failed = false;
     match modrinth::version_by_hash(dl, &jar.sha1).await {
-        Ok(Some(version)) => return finish_identification(dl, cache, jar, version, target).await,
+        // The lookup is *by* this hash, and the answer is checked against it anyway: a registry, or
+        // whatever sits in front of one, must not be able to name these bytes as some other file.
+        Ok(Some(version)) if version_carries(&version, &jar.sha1) => {
+            return claim(dl, cache, jar, version, target).await;
+        }
+        Ok(Some(version)) => {
+            util::warn(format!(
+                "Modrinth answered with version {}, whose files do not include {}; ignoring it",
+                version.id, jar.sha1
+            ));
+            failed = true;
+        }
         Ok(None) => {}
         Err(e) => {
             util::warn(format!(
                 "could not identify {} on Modrinth: {e:#}",
                 jar.filename
             ));
+            failed = true;
         }
     }
 
@@ -298,38 +356,50 @@ async fn identify(
         match std::fs::read(&jar.path) {
             Ok(bytes) => {
                 match crate::mc::curseforge::identify_by_bytes(dl, &bytes, &jar.sha1).await {
-                    Ok(Some(version)) => {
-                        return finish_identification(dl, cache, jar, version, target).await;
-                    }
+                    Ok(Some(version)) => return claim(dl, cache, jar, version, target).await,
                     Ok(None) => {}
-                    Err(e) => util::warn(format!(
-                        "could not identify {} on CurseForge: {e:#}",
-                        jar.filename
-                    )),
+                    Err(e) => {
+                        util::warn(format!(
+                            "could not identify {} on CurseForge: {e:#}",
+                            jar.filename
+                        ));
+                        failed = true;
+                    }
                 }
             }
-            Err(e) => util::warn(format!(
-                "could not read {}: {e:#} (kept as a local file)",
-                jar.path.display()
-            )),
+            Err(e) => {
+                util::warn(format!(
+                    "could not read {}: {e:#}",
+                    jar.path.display()
+                ));
+                failed = true;
+            }
         }
     }
 
-    util::info(format!(
-        "{} is not published on the registries this install can read; recorded as a local file",
-        jar.filename
-    ));
-    None
+    match failed {
+        true => Identified::Unknown,
+        false => Identified::Unclaimed,
+    }
 }
 
-/// Finish identifying: name the project whose metadata the version belongs to.
-async fn finish_identification(
+/// Whether a version's own files include the hash these bytes have.
+fn version_carries(version: &modrinth::Version, sha1: &str) -> bool {
+    version.files.iter().any(|f| {
+        f.hashes
+            .get("sha1")
+            .is_some_and(|h| h.eq_ignore_ascii_case(sha1))
+    })
+}
+
+/// Name the project whose metadata the version belongs to.
+async fn claim(
     dl: &Downloader,
     cache: &MetadataCache,
     jar: &LocalJar,
     version: modrinth::Version,
     target: Option<&Target>,
-) -> Option<(index::CachedProject, modrinth::Version)> {
+) -> Identified {
     let source = crate::mc::source::parse_project(&version.project_id).0;
     match index::project_meta(dl, cache, &version.project_id, target).await {
         Ok(project) => {
@@ -340,16 +410,16 @@ async fn finish_identification(
                 version.version_number,
                 source.as_str(),
             ));
-            Some((project, version))
+            Identified::Claimed(Box::new((project, version)))
         }
-        // The hash is known but the project cannot be read: an index problem, and the entry stays
-        // local rather than half-identified.
+        // The bytes are known but the project cannot be read: a failed read, not a negative answer,
+        // so the entry stays local rather than half-identified.
         Err(e) => {
             util::warn(format!(
                 "could not read the project behind {}: {e:#} (kept as a local file)",
                 jar.filename
             ));
-            None
+            Identified::Unknown
         }
     }
 }
@@ -428,4 +498,56 @@ fn record_local(dir: &Path, jar: &LocalJar) -> Result<()> {
     }
     lock.save(dir)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    fn file(sha1: Option<&str>) -> modrinth::VersionFile {
+        let mut hashes = BTreeMap::new();
+        if let Some(sha1) = sha1 {
+            hashes.insert("sha1".to_string(), sha1.to_string());
+        }
+        modrinth::VersionFile {
+            url: "https://cdn.example/x.jar".to_string(),
+            filename: "x.jar".to_string(),
+            size: 1,
+            primary: true,
+            hashes,
+        }
+    }
+
+    fn version(files: Vec<modrinth::VersionFile>) -> modrinth::Version {
+        modrinth::Version {
+            id: "v1".to_string(),
+            project_id: "AANobbMI".to_string(),
+            name: "x".to_string(),
+            version_number: "1.0".to_string(),
+            version_type: "release".to_string(),
+            game_versions: vec!["1.21.1".to_string()],
+            loaders: vec!["fabric".to_string()],
+            environment: String::new(),
+            files,
+            dependencies: Vec::new(),
+            date_published: "2026-01-01T00:00:00Z".to_string(),
+        }
+    }
+
+    #[test]
+    fn a_hash_lookup_answer_is_checked_against_the_hash_we_asked_about() {
+        // The lookup is *by* this hash, and the answer is still not taken on faith: whatever
+        // answered must not be able to name these bytes as some other file.
+        assert!(version_carries(
+            &version(vec![file(Some("ABC123"))]),
+            "abc123"
+        ));
+        assert!(!version_carries(
+            &version(vec![file(Some("something-else"))]),
+            "abc123"
+        ));
+        assert!(!version_carries(&version(vec![file(None)]), "abc123"));
+        assert!(!version_carries(&version(Vec::new()), "abc123"));
+    }
 }

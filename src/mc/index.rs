@@ -205,7 +205,7 @@ impl RegistryIndex {
         // a non-default registry is qualified. A key nobody qualified is not matched to something
         // it might not mean.
         let source = source::parse_project(&entry.project_id).0;
-        let canonical = self.canonical_key(&entry);
+        let canonical = canonical_key(source, &entry.slug);
         for key in [
             entry.project_id.clone(),
             source::qualify(source, &entry.slug),
@@ -213,13 +213,6 @@ impl RegistryIndex {
             self.aliases.insert(key, canonical.clone());
         }
         self.projects.insert(canonical, entry);
-    }
-
-    /// The key a project is stored and looked up under: bare for the default registry, prefixed
-    /// otherwise.
-    fn canonical_key(&self, entry: &CachedProject) -> String {
-        let source = source::parse_project(&entry.project_id).0;
-        source::qualify(source, &entry.slug)
     }
 
     pub fn insert_installed(&mut self, artifact: InstalledArtifact) {
@@ -264,14 +257,20 @@ struct Provider {
 
 impl CandidateIndex for RegistryIndex {
     fn lookup(&self, project: &str) -> Known {
+        // Normalise first: `mr:sodium`, `modrinth:sodium` and `sodium` are one key, and an input
+        // that is not normalised here would miss the alias map entirely and look unindexed.
+        let wanted = source::canonical(project);
         let key = self
             .aliases
-            .get(project)
+            .get(&wanted)
             .map(String::as_str)
-            .unwrap_or(project);
+            .unwrap_or(&wanted);
         match self.projects.get(key) {
             Some(entry) => Known::Project {
-                canonical: entry.slug.clone(),
+                // The *map* key, not the display slug: the solver dedupes on this, and two
+                // registries can both publish a `jei`. Bare `jei` would make the second one look
+                // like a project it had already handled.
+                canonical: key.to_string(),
                 candidates: entry.candidates(),
             },
             None => Known::Unindexed,
@@ -334,6 +333,43 @@ impl CandidateIndex for RegistryIndex {
     }
 }
 
+/// The key a project is stored and looked up under: bare for the default registry, prefixed
+/// otherwise.
+fn canonical_key(source: SourceId, slug: &str) -> String {
+    source::qualify(source, slug)
+}
+
+/// A cache file name for a project key.
+///
+/// A key can hold `:` (the registry prefix) and `@` (the target a CurseForge answer was narrowed
+/// to), and neither is legal in a Windows file name — an unsanitised key would make every cache
+/// write fail there. The short hash keeps two keys that differ only in such a character apart,
+/// because serving one project's cached facts for another is exactly the kind of quiet wrong answer
+/// this cache must not produce.
+fn cache_file_stem(key: &str) -> String {
+    let mut stem = String::with_capacity(key.len());
+    let mut replaced = false;
+    for c in key.chars() {
+        match c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+            true => stem.push(c),
+            false => {
+                replaced = true;
+                stem.push('_');
+            }
+        }
+    }
+    if stem.trim_matches(['.', '_', '-']).is_empty() {
+        return "unknown".to_string();
+    }
+    match replaced {
+        true => format!(
+            "{stem}-{}",
+            crate::util::prefix(&crate::util::sha1_hex(key.as_bytes()), 8)
+        ),
+        false => stem,
+    }
+}
+
 /// On-disk cache of per-project facts.
 pub struct MetadataCache {
     /// `None` uses the standard location; tests point this at a temp directory.
@@ -364,12 +400,10 @@ impl MetadataCache {
     }
 
     fn path(&self, source: SourceId, project: &str) -> PathBuf {
+        let stem = cache_file_stem(project);
         match &self.dir {
-            Some(dir) => dir.join(format!(
-                "{}.json",
-                crate::util::safe_file_name(project).unwrap_or_else(|| "unknown".to_string())
-            )),
-            None => paths::index_project_path(source.as_str(), project),
+            Some(dir) => dir.join(format!("{stem}.json")),
+            None => paths::index_project_path(source.as_str(), &stem),
         }
     }
 
@@ -1083,6 +1117,38 @@ mod tests {
     }
 
     #[test]
+    fn a_prefixed_default_key_resolves_like_a_bare_one() {
+        // `mr:sodium` and `sodium` are one project, and a declaration may use either spelling.
+        let mut index = RegistryIndex::default();
+        index.insert(CachedProject::from_parts(
+            &project(),
+            vec![version("0.6", "release", "")],
+        ));
+
+        for key in ["sodium", "mr:sodium", "modrinth:sodium", "AANobbMI"] {
+            match index.lookup(key) {
+                Known::Project { canonical, .. } => assert_eq!(canonical, "sodium", "{key}"),
+                Known::Unindexed => panic!("{key} must resolve"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_cache_file_name_is_legal_everywhere_and_never_shared() {
+        assert_eq!(cache_file_stem("sodium"), "sodium");
+
+        let cf = cache_file_stem("cf:238222@1.21.1-fabric");
+        assert!(!cf.contains(':') && !cf.contains('@'), "{cf}");
+        assert!(cf.starts_with("cf_238222_1.21.1-fabric"), "{cf}");
+
+        // Two keys that differ only in a character a file name cannot hold must not share a file:
+        // serving one project's cached facts for another is a quiet wrong answer.
+        assert_ne!(cache_file_stem("cf:jei"), cache_file_stem("cf_jei"));
+        assert_eq!(cache_file_stem(""), "unknown");
+        assert_eq!(cache_file_stem(".."), "unknown");
+    }
+
+    #[test]
     fn two_registries_can_hold_the_same_slug_without_shadowing_each_other() {
         let mut index = RegistryIndex::default();
         index.insert(CachedProject::from_parts(
@@ -1107,18 +1173,31 @@ mod tests {
 
         // A bare key is the default registry, and nothing else.
         match index.lookup("jei") {
-            Known::Project { candidates, .. } => {
-                assert_eq!(candidates[0].project, "mrjei-id", "the bare slug is Modrinth's")
+            Known::Project {
+                canonical,
+                candidates,
+            } => {
+                assert_eq!(candidates[0].project, "mrjei-id", "the bare slug is Modrinth's");
+                assert_eq!(canonical, "jei");
             }
             Known::Unindexed => panic!("a bare slug must still resolve"),
         }
         // A CurseForge key answers to its id and its qualified slug, and to nothing unqualified.
         for key in ["cf:jei", "cf:238222"] {
             match index.lookup(key) {
-                Known::Project { candidates, .. } => assert_eq!(
-                    candidates[0].project, "cf:238222",
-                    "{key} must reach the CurseForge project"
-                ),
+                Known::Project {
+                    canonical,
+                    candidates,
+                } => {
+                    assert_eq!(
+                        canonical, "cf:jei",
+                        "the canonical key is what the solver dedupes on: {key}"
+                    );
+                    assert_eq!(
+                        candidates[0].project, "cf:238222",
+                        "{key} must reach the CurseForge project"
+                    );
+                }
                 Known::Unindexed => panic!("{key} must resolve"),
             }
         }

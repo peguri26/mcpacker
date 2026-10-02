@@ -212,11 +212,13 @@ impl Downloader {
             }
             match req.send().await {
                 Ok(resp) if resp.status().is_success() => {
-                    return resp
+                    // Strict, like the GET path: a response that is not UTF-8 is a broken response,
+                    // and lossy bytes only turn into a vaguer JSON error two lines later.
+                    let bytes = resp
                         .bytes()
                         .await
-                        .context("failed to read response bytes")
-                        .map(|b| String::from_utf8_lossy(&b).to_string());
+                        .context("failed to read response bytes")?;
+                    return String::from_utf8(bytes.to_vec()).context("响应不是 UTF-8");
                 }
                 Ok(resp) => {
                     last = Some(

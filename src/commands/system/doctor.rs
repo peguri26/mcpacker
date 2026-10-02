@@ -12,7 +12,8 @@ use crate::net::download::CurseForgeAccess;
 /// configured, and the routes differ in what they can look up — the community mirror needs no key
 /// but has no fingerprint endpoint, so a jar can only be identified by hand-supplied file ids
 /// there. One line, and the user knows which of their expectations is wrong.
-fn sources_line(cfg: &Config) -> String {    let mut parts = Vec::new();
+fn sources_line(cfg: &Config) -> String {
+    let mut parts = Vec::new();
     for source in [SourceId::Modrinth, SourceId::CurseForge] {
         let route = match source {
             // Modrinth is read from its own API; the configured download mirror (bmclapi and
@@ -31,7 +32,9 @@ fn sources_line(cfg: &Config) -> String {    let mut parts = Vec::new();
         if !caps.hash_lookup {
             notes.push("no hash lookup".to_string());
         }
-        if source == SourceId::CurseForge && cfg.curseforge_key.is_empty() {
+        // Asked of the route, not of the key again: the mirror *is* the fallback, so saying it in
+        // the same breath as the route keeps the two from being derived differently.
+        if route == Route::Mirror {
             notes.push("modpacks fall back to the mirror".to_string());
         }
         parts.push(match notes.is_empty() {

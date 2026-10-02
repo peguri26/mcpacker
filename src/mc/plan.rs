@@ -255,7 +255,7 @@ pub fn lock_unverifiable(inst: &Instance, lock: &Lock) -> Option<String> {
             continue;
         }
         let wanted = crate::mc::source::canonical(slug);
-        let entry = lock.mods.iter().find(|m| m.declared && m.key() == wanted);
+        let entry = lock.mods.iter().find(|m| m.declared && m.keys().contains(&wanted));
         // A missing entry is a staleness problem, which the staleness check reports.
         let Some(entry) = entry else { continue };
         if entry.version_number.trim().is_empty() {
@@ -308,7 +308,7 @@ pub fn lock_staleness(inst: &Instance, lock: &Lock, request: &SolveRequest) -> O
 
     for (slug, requirement) in &inst.dependencies {
         let wanted = crate::mc::source::canonical(slug);
-        let Some(entry) = lock.mods.iter().find(|m| m.declared && m.key() == wanted) else {
+        let Some(entry) = lock.mods.iter().find(|m| m.declared && m.keys().contains(&wanted)) else {
             return Some(format!("{slug} is declared in mcv.toml but not locked"));
         };
         let requirement = requirement.trim();
@@ -325,13 +325,18 @@ pub fn lock_staleness(inst: &Instance, lock: &Lock, request: &SolveRequest) -> O
     }
 
     // Both sides are compared in one spelling: a declaration written `mr:sodium` and an entry whose
-    // key is a CurseForge one must not be mistaken for each other just because one is unprefixed.
+    // key is a CurseForge one must not be mistaken for each other just because one is unprefixed,
+    // and a declaration written as a project id must still find its entry.
     let declared: std::collections::HashSet<String> = inst
         .dependencies
         .keys()
         .map(|key| crate::mc::source::canonical(key))
         .collect();
-    if let Some(extra) = lock.mods.iter().find(|m| m.declared && !declared.contains(&m.key())) {
+    if let Some(extra) = lock
+        .mods
+        .iter()
+        .find(|m| m.declared && !m.keys().iter().any(|k| declared.contains(k)))
+    {
         return Some(format!(
             "{} is locked as declared but is no longer in mcv.toml",
             extra.slug
@@ -902,6 +907,36 @@ mod tests {
         let inst = inst_with(&[("sodium", "*")]);
 
         assert_eq!(stale(&inst, &current_lock()), None);
+    }
+
+    #[test]
+    fn a_declaration_may_name_a_project_by_its_id() {
+        // `AANobbMI = "*"` is a documented Modrinth spelling, and the index resolves it. Reading the
+        // entry only by slug made --check call a lock stale immediately after writing it.
+        let inst = inst_with(&[("AANobbMI", "*")]);
+        let mut lock = current_lock();
+        lock.mods[0].project_id = "AANobbMI".to_string();
+        assert_eq!(stale(&inst, &lock), None);
+
+        // The same in the other direction: an entry whose slug the declaration never used, but
+        // whose project id it did.
+        lock.mods[0].slug = "unnamed-in-lock".to_string();
+        assert_eq!(stale(&inst, &lock), None);
+    }
+
+    #[test]
+    fn a_declaration_for_another_registry_is_not_satisfied_by_this_entry() {
+        // A CurseForge `jei` and a Modrinth `jei` are different projects, and the bare key is the
+        // default registry's: one must never answer for the other.
+        let inst = inst_with(&[("cf:jei", "*")]);
+        let mut lock = current_lock();
+        lock.mods[0].slug = "jei".to_string();
+        lock.mods[0].project_id = "mrjei".to_string();
+
+        assert!(
+            stale(&inst, &lock).is_some(),
+            "a Modrinth jei cannot satisfy a CurseForge declaration"
+        );
     }
 
     #[test]
