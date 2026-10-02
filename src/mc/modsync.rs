@@ -526,6 +526,48 @@ mod tests {
     }
 
     #[test]
+    fn a_curseforge_entry_syncs_with_the_same_contract_as_any_other() {
+        // The sync side never learned about registries and should not: a lock entry is a file name,
+        // a hash and a URL, and a CurseForge entry arrives at the CDN through exactly the same path.
+        let tmp = std::env::temp_dir().join(format!("mcv-test-cf-sync-{}", util::uuid_v4()));
+        let mods_dir = tmp.join("mods");
+        std::fs::create_dir_all(&mods_dir).unwrap();
+
+        let mut cf = test_mod("jei", "jei-1.21.1-fabric-19.51.0.418.jar", "cf-sha1", &[], "both");
+        cf.project_id = "cf:238222".to_string();
+        cf.url = "https://edge.forgecdn.net/files/8792/636/jei.jar".to_string();
+        let mut lock = Lock::new("1.21.1", "dummy");
+        lock.mods.push(cf);
+
+        let plan = ModSync::plan_sync(&tmp, &lock, SideFilter::All).unwrap();
+        assert_eq!(plan.to_download.len(), 1, "a missing file is a download");
+        assert!(
+            plan.to_download[0].url.starts_with("https://edge.forgecdn.net/"),
+            "the official CDN, not a mirror's bandwidth: {:?}",
+            plan.to_download[0].url
+        );
+
+        // A file whose author disabled third-party distribution locks with no URL at all, and sync
+        // must say it cannot repair that rather than pretending it can.
+        let mut restricted = test_mod(
+            "restricted",
+            "restricted-1.0.jar",
+            "restricted-sha1",
+            &[],
+            "both",
+        );
+        restricted.url = String::new();
+        let mut lock = Lock::new("1.21.1", "dummy");
+        lock.mods.push(restricted);
+
+        let plan = ModSync::plan_sync(&tmp, &lock, SideFilter::All).unwrap();
+        assert!(plan.to_download.is_empty());
+        assert_eq!(plan.unrepairable, vec!["restricted-1.0.jar".to_string()]);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
     fn sync_reuses_a_jar_the_resolver_downloaded() {
         let tmp = std::env::temp_dir().join(format!("mcv-test-blob-{}", util::uuid_v4()));
         let blobs = tmp.join("jars");

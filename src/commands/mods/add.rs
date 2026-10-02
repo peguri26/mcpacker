@@ -14,6 +14,9 @@ use crate::util;
 
 /// A jar handed over directly, and what a registry says about its bytes.
 struct LocalJar {
+    /// Where it now lives inside the instance: the fingerprints are computed from these bytes, so
+    /// the path travels with the entry rather than being rebuilt from its parts.
+    path: PathBuf,
     /// The name it keeps inside the instance. The bytes are already here, so renaming them to the
     /// registry's convention would only force a pointless re-download.
     filename: String,
@@ -260,6 +263,7 @@ fn copy_local(dir: &Path, target: &str, r#type: Option<&str>) -> Result<Option<L
     std::fs::copy(&p, &dest)?;
     let sha1 = util::sha1_file(&dest)?;
     Ok(Some(LocalJar {
+        path: dest,
         filename,
         subdir: subdir.to_string(),
         sha1,
@@ -277,25 +281,56 @@ async fn identify(
     jar: &LocalJar,
     target: Option<&Target>,
 ) -> Option<(index::CachedProject, modrinth::Version)> {
-    let version = match modrinth::version_by_hash(dl, &jar.sha1).await {
-        Ok(Some(version)) => version,
-        // Say which registry could not answer, so a CurseForge-only file does not look like a file
-        // that does not exist anywhere.
-        Ok(None) => {
-            util::info(format!(
-                "{} is not published on Modrinth; recorded as a local file (CurseForge files cannot be looked up by hash yet)",
-                jar.filename
-            ));
-            return None;
-        }
+    match modrinth::version_by_hash(dl, &jar.sha1).await {
+        Ok(Some(version)) => return finish_identification(dl, cache, jar, version, target).await,
+        Ok(None) => {}
         Err(e) => {
             util::warn(format!(
-                "could not identify {}: {e:#} (kept as a local file)",
+                "could not identify {} on Modrinth: {e:#}",
                 jar.filename
             ));
-            return None;
         }
-    };
+    }
+
+    // Modrinth does not know these bytes. CurseForge might — its lookup exists on its own API
+    // alone, so it is asked only when that route is the one in use.
+    if dl.curseforge.route == crate::mc::source::Route::Official {
+        match std::fs::read(&jar.path) {
+            Ok(bytes) => {
+                match crate::mc::curseforge::identify_by_bytes(dl, &bytes, &jar.sha1).await {
+                    Ok(Some(version)) => {
+                        return finish_identification(dl, cache, jar, version, target).await;
+                    }
+                    Ok(None) => {}
+                    Err(e) => util::warn(format!(
+                        "could not identify {} on CurseForge: {e:#}",
+                        jar.filename
+                    )),
+                }
+            }
+            Err(e) => util::warn(format!(
+                "could not read {}: {e:#} (kept as a local file)",
+                jar.path.display()
+            )),
+        }
+    }
+
+    util::info(format!(
+        "{} is not published on the registries this install can read; recorded as a local file",
+        jar.filename
+    ));
+    None
+}
+
+/// Finish identifying: name the project whose metadata the version belongs to.
+async fn finish_identification(
+    dl: &Downloader,
+    cache: &MetadataCache,
+    jar: &LocalJar,
+    version: modrinth::Version,
+    target: Option<&Target>,
+) -> Option<(index::CachedProject, modrinth::Version)> {
+    let source = crate::mc::source::parse_project(&version.project_id).0;
     match index::project_meta(dl, cache, &version.project_id, target).await {
         Ok(project) => {
             util::info(format!(
@@ -303,7 +338,7 @@ async fn identify(
                 jar.filename,
                 project.slug,
                 version.version_number,
-                crate::mc::source::SourceId::Modrinth.as_str(),
+                source.as_str(),
             ));
             Some((project, version))
         }

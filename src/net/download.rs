@@ -194,6 +194,45 @@ impl Downloader {
         Err(last.expect("循环至少执行一次"))
     }
 
+    /// A metadata POST with headers, for an API that takes its input in the body.
+    pub async fn post_json_with(
+        &self,
+        url: &str,
+        headers: &[(&str, &str)],
+        body: &serde_json::Value,
+    ) -> Result<String> {
+        let mut last: Option<anyhow::Error> = None;
+        for attempt in 0..2 {
+            if attempt > 0 {
+                tokio::time::sleep(Duration::from_millis(500 * attempt as u64)).await;
+            }
+            let mut req = self.client.post(url).json(body);
+            for (name, value) in headers {
+                req = req.header(*name, *value);
+            }
+            match req.send().await {
+                Ok(resp) if resp.status().is_success() => {
+                    return resp
+                        .bytes()
+                        .await
+                        .context("failed to read response bytes")
+                        .map(|b| String::from_utf8_lossy(&b).to_string());
+                }
+                Ok(resp) => {
+                    last = Some(
+                        HttpStatus {
+                            status: resp.status().as_u16(),
+                            url: url.to_string(),
+                        }
+                        .into(),
+                    );
+                }
+                Err(e) => last = Some(anyhow::Error::new(e).context(format!("request failed: {url}"))),
+            }
+        }
+        Err(last.expect("循环至少执行一次"))
+    }
+
     async fn get_once_with(&self, url: &str, headers: &[(&str, &str)]) -> Result<Vec<u8>> {
         let mut req = self.client.get(url);
         for (name, value) in headers {

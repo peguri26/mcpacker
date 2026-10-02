@@ -21,7 +21,7 @@ use serde::Deserialize;
 use crate::mc::index::CachedProject;
 use crate::mc::modrinth::{Dependency, Project, Version, VersionFile};
 use crate::mc::resolve::Target;
-use crate::mc::source::{SourceId, qualify};
+use crate::mc::source::{Route, SourceId, qualify};
 use crate::net::download::Downloader;
 
 #[derive(Debug, Deserialize)]
@@ -60,6 +60,10 @@ struct Mod {
 #[serde(rename_all = "camelCase")]
 struct File {
     id: u32,
+    /// Which project the file belongs to. Unused by the listing path (the project is already known
+    /// there) but essential to a fingerprint match, where the file is all the answer contains.
+    #[serde(default)]
+    mod_id: u32,
     #[serde(default)]
     display_name: String,
     #[serde(default)]
@@ -72,6 +76,10 @@ struct File {
     file_date: String,
     #[serde(default)]
     file_length: i64,
+    /// MurmurHash2 of the file, as CurseForge computed it. Used to check that an "exact match"
+    /// really is the fingerprint we sent.
+    #[serde(default)]
+    file_fingerprint: i64,
     /// Absent when the author disabled third-party distribution: lockable, not installable.
     #[serde(default)]
     download_url: Option<String>,
@@ -80,6 +88,18 @@ struct File {
     game_versions: Vec<String>,
     #[serde(default)]
     dependencies: Vec<FileDependency>,
+}
+
+#[derive(Debug, Deserialize)]
+struct FingerprintMatches {
+    #[serde(default)]
+    exact_matches: Vec<FileMatch>,
+}
+
+#[derive(Debug, Deserialize)]
+struct FileMatch {
+    #[serde(default)]
+    file: Option<File>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -99,6 +119,104 @@ struct FileDependency {
     /// 1 embedded, 2 optional, 3 required, 4 tool, 5 incompatible, 6 include.
     #[serde(default)]
     relation_type: u32,
+}
+
+/// CurseForge's file fingerprint: MurmurHash2 (32-bit) with seed 1, which is the hash its own
+/// launcher computes over a jar.
+///
+/// Written from the reference implementation's shape rather than a crate because it is the only
+/// hash in the project with a fixed seed and a signed-result convention attached to it, and both
+/// matter: a fingerprint is compared against a value CurseForge produced.
+pub fn murmur2(data: &[u8]) -> u32 {
+    const M: u32 = 0x5bd1_e995;
+    const R: u32 = 24;
+
+    let len = data.len() as u32;
+    let mut h: u32 = 1 ^ len;
+    let mut i = 0usize;
+    while i + 4 <= data.len() {
+        let mut k = u32::from_le_bytes([data[i], data[i + 1], data[i + 2], data[i + 3]]);
+        k = k.wrapping_mul(M);
+        k ^= k >> R;
+        k = k.wrapping_mul(M);
+        h = h.wrapping_mul(M);
+        h ^= k;
+        i += 4;
+    }
+    // The tail is mixed in byte by byte, most significant first, as in the original.
+    let tail = &data[i..];
+    if tail.len() == 3 {
+        h ^= (tail[2] as u32) << 16;
+    }
+    if tail.len() >= 2 {
+        h ^= (tail[1] as u32) << 8;
+    }
+    if !tail.is_empty() {
+        h ^= tail[0] as u32;
+        h = h.wrapping_mul(M);
+    }
+    h ^= h >> 13;
+    h = h.wrapping_mul(M);
+    h ^= h >> 15;
+    h
+}
+
+/// Whether a fingerprint CurseForge reported is the hash we computed.
+///
+/// The API's field is a 32-bit integer, so a hash with the top bit set can arrive negative while
+/// the maths above produces an unsigned value. Comparing only one of the two spellings would drop
+/// exactly half of all files.
+pub fn fingerprint_matches(fingerprint: i64, hash: u32) -> bool {
+    fingerprint == i64::from(hash) || fingerprint == i64::from(hash as i32)
+}
+
+/// Which published file these bytes are, by fingerprint and by their own SHA-1.
+///
+/// This is the only hash lookup CurseForge offers, and it exists on its own API alone — the mirror
+/// answers 404 there — so it is reachable only when the user has supplied a key. `None` means no
+/// file matched, which for a jar built locally is the normal answer.
+pub(crate) async fn identify_by_bytes(
+    dl: &Downloader,
+    data: &[u8],
+    sha1: &str,
+) -> Result<Option<Version>> {
+    if dl.curseforge.route != Route::Official {
+        anyhow::bail!(
+            "CurseForge cannot look up a file by hash on the mirror route (set a key with 'mcv config set curseforge-key')"
+        );
+    }
+    // The API's schema is a 32-bit signed integer, so that is the spelling it is given.
+    let fingerprint = i64::from(murmur2(data) as i32);
+    let body = serde_json::json!({ "fingerprints": [fingerprint] });
+    let matches: FingerprintMatches = post(dl, "/fingerprints", &body).await?;
+    for file in matches.exact_matches.iter().filter_map(|found| found.file.as_ref()) {
+        // Two independent checks, because this path has no live coverage here: the file's own
+        // fingerprint says the API agrees with how we computed it (catching a signed/unsigned
+        // convention that is wrong), and its SHA-1 says we are looking at our bytes.
+        if file.file_fingerprint != 0 && !fingerprint_matches(file.file_fingerprint, murmur2(data)) {
+            crate::util::warn(format!(
+                "CurseForge returned file {} for fingerprint {fingerprint}, but reports its fingerprint as {}; ignoring it",
+                file.id, file.file_fingerprint
+            ));
+            continue;
+        }
+        if !match_agrees(file, sha1) {
+            crate::util::warn(format!(
+                "CurseForge matched file {} by fingerprint, but its SHA-1 is not the one we have; ignoring it",
+                file.id
+            ));
+            continue;
+        }
+        return Ok(version_of(file.mod_id, file));
+    }
+    Ok(None)
+}
+
+/// Whether a fingerprint match carries the same bytes we hashed.
+fn match_agrees(file: &File, sha1: &str) -> bool {
+    file.hashes
+        .iter()
+        .any(|h| h.algo == 1 && h.value.eq_ignore_ascii_case(sha1))
 }
 
 /// Read a project and every file that could matter for `target`.
@@ -121,33 +239,45 @@ pub(crate) async fn project_meta(
 
     let mut files: Vec<File> = get(dl, &format!("/mods/{mod_id}/files?pageSize=50&index=0")).await?;
     if let Some(target) = target {
-        let mut query = format!(
-            "/mods/{mod_id}/files?pageSize=50&index=0&gameVersion={}",
-            crate::mc::modrinth::urlencode(&target.minecraft)
-        );
+        let scoped = |loader: Option<u32>| {
+            let mut query = format!(
+                "/mods/{mod_id}/files?pageSize=50&index=0&gameVersion={}",
+                crate::mc::modrinth::urlencode(&target.minecraft)
+            );
+            if let Some(loader) = loader {
+                query.push_str(&format!("&modLoaderType={loader}"));
+            }
+            query
+        };
+        let mut queries = vec![scoped(None)];
         if let Some(loader) = loader_type(&target.loader) {
-            query.push_str(&format!("&modLoaderType={loader}"));
+            // Both are asked for: the loader-filtered one is what the resolution wants, and the
+            // loader-less one is what lets a refusal say "there is a 1.21.1 file, it is just not
+            // for your loader" instead of "no version supports 1.21.1".
+            queries.push(scoped(Some(loader)));
         }
-        match get::<Vec<File>>(dl, &query).await {
-            Ok(scoped) => {
-                for file in scoped {
-                    if !files.iter().any(|known| known.id == file.id) {
-                        files.push(file);
+        for query in queries {
+            match get::<Vec<File>>(dl, &query).await {
+                Ok(scoped) => {
+                    for file in scoped {
+                        if !files.iter().any(|known| known.id == file.id) {
+                            files.push(file);
+                        }
                     }
                 }
+                // The unfiltered page is already in hand, so a failed narrowing is a lost extra, not
+                // a failed read — but silence about it would be a lie about how much was asked for.
+                Err(e) => crate::util::warn(format!(
+                    "could not narrow {key} to minecraft {}: {e:#}",
+                    target.minecraft
+                )),
             }
-            // The unfiltered page is already in hand, so a failed narrowing is a lost extra, not a
-            // failed read — but silence about it would be a lie about how much was asked for.
-            Err(e) => crate::util::warn(format!(
-                "could not narrow {key} to minecraft {}: {e:#}",
-                target.minecraft
-            )),
         }
     }
 
     let versions: Vec<Version> = files
         .iter()
-        .filter_map(|file| version_of(&project, file))
+        .filter_map(|file| version_of(project.id, file))
         .collect();
     Ok(CachedProject::from_parts(
         &Project {
@@ -255,11 +385,30 @@ async fn get<T: for<'de> Deserialize<'de>>(dl: &Downloader, path: &str) -> Resul
     Ok(envelope.data)
 }
 
+/// A POST with a JSON body, for the one endpoint that takes its input as a request rather than a
+/// path: a set of fingerprints.
+async fn post<T: for<'de> Deserialize<'de>>(
+    dl: &Downloader,
+    path: &str,
+    body: &serde_json::Value,
+) -> Result<T> {
+    let url = format!("{}{path}", dl.curseforge.base);
+    let owned: Vec<(&str, String)> = dl.curseforge.headers();
+    let headers: Vec<(&str, &str)> = owned
+        .iter()
+        .map(|(k, v)| (*k, v.as_str()))
+        .collect();
+    let text = dl.post_json_with(&url, &headers, body).await?;
+    let envelope: Envelope<T> = serde_json::from_str(&text)
+        .with_context(|| format!("解析 CurseForge 响应失败: {path}"))?;
+    Ok(envelope.data)
+}
+
 /// One published file as a candidate the resolver can weigh.
 ///
 /// `None` when the file carries no SHA-1: without a hash it cannot be verified or locked, so it is
 /// not a candidate rather than a candidate that cannot be installed.
-fn version_of(project: &Mod, file: &File) -> Option<Version> {
+fn version_of(mod_id: u32, file: &File) -> Option<Version> {
     let sha1 = file
         .hashes
         .iter()
@@ -291,7 +440,7 @@ fn version_of(project: &Mod, file: &File) -> Option<Version> {
 
     Some(Version {
         id: file.id.to_string(),
-        project_id: qualify(SourceId::CurseForge, &project.id.to_string()),
+        project_id: qualify(SourceId::CurseForge, &mod_id.to_string()),
         name: name.clone(),
         version_number,
         version_type: match file.release_type {
@@ -396,11 +545,59 @@ mod tests {
     }
 
     #[test]
+    fn murmur2_matches_the_reference_implementation() {
+        // Vectors produced by the canonical Java MurmurHash2 (seed 1) that CurseForge's own tooling
+        // uses, including one whose unsigned value exceeds 2^31 — which is exactly the case the
+        // signed/unsigned convention has to survive.
+        let cases: [(&[u8], u32); 8] = [
+            (b"", 1540447798),
+            (b"a", 626045324),
+            (b"ab", 1692487918),
+            (b"abc", 1621425345),
+            (b"abcd", 3376380438),
+            (b"abcde", 3469237630),
+            (b"hello world", 2213174766),
+            (b"The quick brown fox jumps over the lazy dog", 504383975),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(
+                murmur2(input),
+                expected,
+                "murmur2 of {:?}",
+                String::from_utf8_lossy(input)
+            );
+        }
+    }
+
+    #[test]
+    fn a_fingerprint_may_be_reported_signed() {
+        // "abcd" hashes above 2^31, so the API can hand it back as a negative int32 while the maths
+        // produces an unsigned value. Accepting only one spelling would lose half of all files.
+        let hash = murmur2(b"abcd");
+        assert!(fingerprint_matches(3376380438, hash));
+        assert!(fingerprint_matches(-918586858, hash));
+        assert!(!fingerprint_matches(0, hash));
+    }
+
+    #[test]
+    fn a_fingerprint_match_is_only_trusted_when_the_bytes_agree() {
+        let file: File = serde_json::from_str(file_json()).unwrap();
+        assert!(match_agrees(&file, "ABC123"), "hash comparison ignores case");
+        assert!(
+            !match_agrees(&file, "something-else"),
+            "an exact-match claim that does not hold must not rename a jar"
+        );
+        let no_hashes: File =
+            serde_json::from_str(r#"{"id": 1, "modId": 2, "hashes": []}"#).unwrap();
+        assert!(!match_agrees(&no_hashes, "abc123"));
+    }
+
+    #[test]
     fn a_file_becomes_a_candidate_the_resolver_can_weigh() {
         let file: File = serde_json::from_str(file_json()).unwrap();
         let project: Mod = serde_json::from_str(mod_json()).unwrap();
 
-        let version = version_of(&project, &file).expect("a hashed file is a candidate");
+        let version = version_of(project.id, &file).expect("a hashed file is a candidate");
 
         assert_eq!(version.id, "9027820");
         assert_eq!(
@@ -443,7 +640,7 @@ mod tests {
         let project: Mod = serde_json::from_str(mod_json()).unwrap();
 
         assert!(
-            version_of(&project, &file).is_none(),
+            version_of(project.id, &file).is_none(),
             "without a hash it cannot be verified or locked, so it is not installable"
         );
     }
@@ -455,7 +652,7 @@ mod tests {
                 .unwrap();
         let project: Mod = serde_json::from_str(mod_json()).unwrap();
 
-        let version = version_of(&project, &file).expect("still lockable");
+        let version = version_of(project.id, &file).expect("still lockable");
 
         assert_eq!(
             version.files[0].url, "",
@@ -491,6 +688,28 @@ mod tests {
     }
 
     #[test]
+    fn a_loader_only_absence_is_visible_to_a_diagnostic() {
+        // The loader-less request is what makes "there is a 1.21.1 file, it is just not for your
+        // loader" sayable: the resolver can only report that if it was given the file.
+        let file: File = serde_json::from_str(
+            r#"{
+                "id": 1, "modId": 2, "displayName": "mod-1.21.1-forge-1.0",
+                "hashes": [{"value": "sha", "algo": 1}],
+                "gameVersions": ["1.21.1", "Forge"]
+            }"#,
+        )
+        .unwrap();
+        let version = version_of(2, &file).unwrap();
+
+        assert_eq!(version.loaders, vec!["forge"]);
+        assert_eq!(version.game_versions, vec!["1.21.1"]);
+        assert!(
+            version.files[0].hashes.contains_key("sha1"),
+            "a file for the right game version but the wrong loader is still a candidate"
+        );
+    }
+
+    #[test]
     fn a_numeric_key_is_an_id_and_a_slug_is_looked_up() {
         assert_eq!(parse_id("238222"), Some(238222));
         assert_eq!(parse_id(" 238222 "), Some(238222));
@@ -517,7 +736,7 @@ mod tests {
                 client_side: "unknown".to_string(),
                 server_side: "unknown".to_string(),
             },
-            vec![version_of(&project, &file).unwrap()],
+            vec![version_of(project.id, &file).unwrap()],
         );
 
         assert_eq!(entry.project_id, "cf:238222");

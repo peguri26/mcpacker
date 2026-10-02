@@ -100,13 +100,13 @@ impl SourceId {
             },
             // CurseForge's own API: fingerprint lookup, but only with a key.
             //
-            // `hash_lookup` is false for both routes because mcv does not use the endpoint yet —
-            // reaching it needs murmur2 hashing, and the mirror cannot answer it at all. Advertising
-            // a lookup the code never performs would be the one kind of lie this table exists to
-            // prevent.
+            // The mirror has no `/v1/fingerprints` at all, which is why the free route cannot be
+            // asked what a jar is. The lookup is implemented (`curseforge::identify_by_bytes`,
+            // MurmurHash2 of seed 1 against vectors from the reference implementation) but has no
+            // live coverage here: that needs a key.
             (SourceId::CurseForge, Route::Official) => Capabilities {
                 dependency_ranges: false,
-                hash_lookup: false,
+                hash_lookup: true,
                 needs_key: true,
             },
             // The mirror serves projects, files, hashes and edges, but `/v1/fingerprints` is 404
@@ -156,6 +156,19 @@ pub fn qualify(source: SourceId, key: &str) -> String {
 /// entry answers to the same string its declaration used.
 pub fn canonical(spec: &str) -> String {
     parse_project(spec).1
+}
+
+/// The routes a resolution would read through, as they are recorded in a lock.
+///
+/// One entry per registry, so a lock says how each of its projects was looked up. Modrinth is always
+/// read from its own API; CurseForge depends on whether this install has a key.
+pub fn route_specs(curseforge: Route) -> Vec<String> {
+    let mut specs = vec![
+        format!("{}:{}", SourceId::Modrinth.as_str(), Route::Official.as_str()),
+        format!("{}:{}", SourceId::CurseForge.as_str(), curseforge.as_str()),
+    ];
+    specs.sort();
+    specs
 }
 
 #[cfg(test)]
@@ -215,6 +228,18 @@ mod tests {
     }
 
     #[test]
+    fn routes_name_the_registry_and_the_route() {
+        assert_eq!(
+            route_specs(Route::Mirror),
+            vec!["curseforge:mirror", "modrinth:official"]
+        );
+        assert_eq!(
+            route_specs(Route::Official),
+            vec!["curseforge:official", "modrinth:official"]
+        );
+    }
+
+    #[test]
     fn capabilities_say_what_a_route_cannot_answer() {
         // The mirror is the only free CurseForge route, and it cannot answer a hash.
         let mirror = SourceId::CurseForge.capabilities(Route::Mirror);
@@ -224,9 +249,8 @@ mod tests {
         let official = SourceId::CurseForge.capabilities(Route::Official);
         assert!(official.needs_key, "the honest reason to ask for a key");
         assert!(
-            !official.hash_lookup,
-            "the endpoint exists but mcv does not call it, and a capability table that flatters us \
-             is worse than one that admits the gap"
+            official.hash_lookup,
+            "a key buys the fingerprint lookup, and the code that uses it exists"
         );
 
         // Modrinth answers hashes either way, and never invents ranges it does not publish.

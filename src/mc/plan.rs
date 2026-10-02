@@ -77,7 +77,9 @@ impl TargetPlan {
             solve: SolveLock {
                 loader: target.loader.clone(),
                 prerelease: prerelease_name(target.prerelease).to_string(),
-                source: "modrinth".to_string(),
+                // Which routes answered is a property of the installation, not of the target, so the
+                // command layer fills it in when it writes the lock (see `plan::route_drift`).
+                routes: Vec::new(),
                 exclude_newer: target.exclude_newer.clone(),
             },
             diagnostics,
@@ -202,6 +204,32 @@ pub enum LockState {
     Stale(String),
     /// The lock records no version to compare, so the declaration cannot be verified offline.
     Unverifiable(String),
+}
+
+/// Whether the routes a lock was solved through still match this installation's.
+///
+/// Not a staleness input: a route changes how fresh an answer is, not which project a key names, so
+/// the pinned bytes stay the pinned bytes. It is worth saying anyway, because a mirror that lags
+/// behind the registry is the difference between "this is the newest version" and "this is the
+/// newest version the mirror has seen". A lock with no recorded routes is *unknown*, not matching:
+/// locks written before routes were recorded must not look like a drift.
+pub fn route_drift(lock: &Lock, current: &[String]) -> Option<String> {
+    let recorded = lock.solve.as_ref().map(|s| s.routes.as_slice()).unwrap_or(&[]);
+    if recorded.is_empty() {
+        return None;
+    }
+    let mut recorded: Vec<&str> = recorded.iter().map(String::as_str).collect();
+    let mut current: Vec<&str> = current.iter().map(String::as_str).collect();
+    recorded.sort_unstable();
+    current.sort_unstable();
+    match recorded == current {
+        true => None,
+        false => Some(format!(
+            "lock was solved through {} but this install uses {} — the versions may be as of a different moment",
+            recorded.join(", "),
+            current.join(", ")
+        )),
+    }
 }
 
 /// The one entry point for "is this lock usable as it stands".
@@ -635,7 +663,34 @@ mod tests {
         );
 
         assert_eq!(plan.solve.prerelease, "if-necessary");
-        assert_eq!(plan.solve.source, "modrinth");
+        assert!(
+            plan.solve.routes.is_empty(),
+            "routes belong to the installation, so the command layer records them when it writes"
+        );
+    }
+
+    #[test]
+    fn route_drift_is_reported_but_never_as_staleness() {
+        let mut lock = Lock::new("1.21.5", "sha");
+        let mirror = crate::mc::source::route_specs(crate::mc::source::Route::Mirror);
+        let official = crate::mc::source::route_specs(crate::mc::source::Route::Official);
+
+        // Nothing recorded: unknown, not equal — a lock from before routes were recorded must not
+        // look like it drifted.
+        assert_eq!(route_drift(&lock, &mirror), None);
+
+        lock.solve = Some(SolveLock {
+            routes: mirror.clone(),
+            ..Default::default()
+        });
+        assert_eq!(route_drift(&lock, &mirror), None, "same route, nothing to say");
+        let drift = route_drift(&lock, &official).expect("a different route is worth saying");
+        assert!(drift.contains("curseforge:mirror"), "{drift}");
+        assert!(drift.contains("curseforge:official"), "{drift}");
+        assert!(
+            drift.contains("as of a different moment"),
+            "it is a freshness caveat, not a broken lock: {drift}"
+        );
     }
 
     #[test]
@@ -823,7 +878,7 @@ mod tests {
         lock.solve = Some(SolveLock {
             loader: "fabric".to_string(),
             prerelease: "if-necessary".to_string(),
-            source: "modrinth".to_string(),
+            routes: Vec::new(),
             exclude_newer: None,
         });
         lock.mods.push(locked("sodium", "sodium-v1", "0.6", "client", &[]));
@@ -1004,7 +1059,7 @@ mod tests {
         lock.solve = Some(SolveLock {
             loader: "fabric".to_string(),
             prerelease: "allow".to_string(),
-            source: "modrinth".to_string(),
+            routes: Vec::new(),
             exclude_newer: None,
         });
 

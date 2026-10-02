@@ -166,7 +166,10 @@ sodium = "*"
 CurseForge is read through whichever route this installation has:
 
 - **its own API** when `mcv config set curseforge-key <key>` has been run: the only route that can
-turn a file fingerprint into a project, and the only one with the full 10k pagination.
+turn a file fingerprint into a project, and the only one with the full 10k pagination. With it,
+`mcv add <jar>` can identify a file you downloaded from curseforge.com by its MurmurHash2
+fingerprint (seed 1), which is what turns a hand-downloaded jar into a project with dependencies.
+
 - **the community mirror** (`mod.mcimirror.top`) with no key: projects, files, SHA-1/MD5 hashes,
 murmur2 fingerprints, dependency edges and `downloadUrl` all come back, but there is no fingerprint
 *lookup* endpoint, so a jar whose file id you do not already know cannot be identified that way.
@@ -209,7 +212,7 @@ Behavior:
 
 - Solves the declared dependencies against the instance target from `mcv.toml` and writes `mcv.lock` with exact versions, SHA-1s, dependency edges and the `[solve]` inputs.
 - **Minimum change**: a version the lock already pinned is kept unless the target or a declared requirement excludes it. Only `--upgrade` / `--upgrade-package` move versions (they are inputs to the resolver, so the report still shows `~ old -> new` against the real lock).
-- `--check`: offline. Answers whether `mcv.lock` still matches `mcv.toml`; a newly released mod version does **not** make it stale. Reports one of `current` / `stale` / `unverifiable` (`--json`), exits non-zero unless current, and cannot be combined with `--upgrade*`.
+- `--check`: offline. Answers whether `mcv.lock` still matches `mcv.toml`; a newly released mod version does **not** make it stale. Reports one of `current` / `stale` / `unverifiable` (`--json`), exits non-zero unless current, and cannot be combined with `--upgrade*`. The lock records the routes it was solved through (`[solve] routes`), and `--check` warns — without failing — when this install reads through different ones, because a mirror's freshness is not the registry's.
 - `--prerelease`: uv-style policy — `if-necessary` (default: prefer a release, fall back to a prerelease with a warning), `allow` (newest wins, prereleases included), `disallow` (only prereleases available is an error).
 - `--exclude-newer`: uv's flag. Versions published after the cutoff (day granularity) are treated as if they did not exist, so a resolution can be reproduced later; it is recorded in `[solve]` and a different cutoff is a different solve input.
 - `--force`: write the resolvable subset even when blockers remain. Without it, blockers are reported as a `Because …` derivation and `mcv.lock` is left untouched.

@@ -21,7 +21,8 @@ pub struct Lock {
     pub mods: Vec<LockedMod>,
 }
 
-/// The inputs a resolution was solved for: the target, the channel policy and the source.
+/// The inputs a resolution was solved for: the target, the channel policy and the routes that
+/// answered.
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 pub struct SolveLock {
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -29,9 +30,11 @@ pub struct SolveLock {
     /// `if-necessary` | `allow` | `disallow`, named after `uv --prerelease`.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub prerelease: String,
-    /// Which source answered: `modrinth` today, mirrors later (ADR 0002 §7).
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub source: String,
+    /// Which route answered each registry, as `<registry>:<route>` (`modrinth:official`,
+    /// `curseforge:mirror`). One lock can hold entries from two registries, so this is a list; a
+    /// lock written before routes were recorded has none, which is *unknown*, not *the same*.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub routes: Vec<String>,
     /// `--exclude-newer` cutoff this lock was solved with, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exclude_newer: Option<String>,

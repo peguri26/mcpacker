@@ -53,13 +53,17 @@ pub async fn run(opts: &Options<'_>) -> Result<()> {
 /// stale** — only the declaration, the constraints, and the solve inputs do.
 fn check(inst: &Instance, lock: &Lock, request: &SolveRequest, json: bool) -> Result<()> {
     let state = lock_state(inst, lock, request);
+    // Read through the same route chooser the client uses, so the report cannot disagree with it.
+    let cfg = Config::load()?;
+    let access = crate::net::download::CurseForgeAccess::from_config(&cfg);
+    let drift = crate::mc::plan::route_drift(lock, &crate::mc::source::route_specs(access.route));
     let (exit_ok, reason) = match &state {
         LockState::Current => (true, String::new()),
         LockState::Stale(reason) => (false, reason.clone()),
         LockState::Unverifiable(reason) => (false, reason.clone()),
     };
     if json {
-        let value = match &state {
+        let mut value = match &state {
             LockState::Current => serde_json::json!({ "state": "current" }),
             LockState::Stale(reason) => {
                 serde_json::json!({ "state": "stale", "reason": reason })
@@ -68,6 +72,9 @@ fn check(inst: &Instance, lock: &Lock, request: &SolveRequest, json: bool) -> Re
                 serde_json::json!({ "state": "unverifiable", "reason": reason })
             }
         };
+        if let Some(drift) = &drift {
+            value["route_drift"] = serde_json::json!(drift);
+        }
         println!("{}", serde_json::to_string_pretty(&value)?);
     } else {
         match &state {
@@ -76,6 +83,9 @@ fn check(inst: &Instance, lock: &Lock, request: &SolveRequest, json: bool) -> Re
             LockState::Unverifiable(_) => {
                 crate::util::warn(format!("cannot verify: {reason}"))
             }
+        }
+        if let Some(drift) = &drift {
+            crate::util::warn(drift);
         }
     }
     if exit_ok {
@@ -190,7 +200,12 @@ pub async fn write_lock(
     // Record what the new lock no longer owns *before* overwriting the old entries, otherwise the
     // superseded files become untracked local jars and are never cleaned up again.
     lock.superseded = crate::mc::plan::superseded_entries(&lock, &mods);
-    lock.solve = Some(plan.solve.clone());
+    // Which route answered is a property of this installation, so the command layer fills it in:
+    // `Source::capabilities` describes what each route *can* answer, and this records what actually
+    // did, which is what makes an inherited lock reviewable.
+    let mut solve = plan.solve.clone();
+    solve.routes = crate::mc::source::route_specs(dl.curseforge.route);
+    lock.solve = Some(solve);
     lock.mods = mods;
     lock.save(dir)?;
     Ok(())
