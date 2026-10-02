@@ -164,16 +164,38 @@ Behavior:
 
 ## mcv lock
 
-Resolve dependencies and generate or refresh `mcv.lock`.
+Resolve dependencies for the instance target and generate or refresh `mcv.lock`.
 
 ```bash
-mcv lock [--update <target>]
+mcv lock [--check] [--upgrade] [--upgrade-package <slug>] [--prerelease <if-necessary|allow|disallow>] [--exclude-newer <YYYY-MM-DD>] [--force]
 ```
 
 Behavior:
 
-- Reads `mcv.toml` declarations -> resolves dependencies with deduplication -> selects exact versions -> writes `mcv.lock`.
-- `--update <target>`: Ignore cached lock for the specified mod and re-resolve to latest compatible version.
+- Solves the declared dependencies against the instance target from `mcv.toml` and writes `mcv.lock` with exact versions, SHA-1s, dependency edges and the `[solve]` inputs.
+- **Minimum change**: a version the lock already pinned is kept unless the target or a declared requirement excludes it. Only `--upgrade` / `--upgrade-package` move versions (they are inputs to the resolver, so the report still shows `~ old -> new` against the real lock).
+- `--check`: offline. Answers whether `mcv.lock` still matches `mcv.toml`; a newly released mod version does **not** make it stale. Reports one of `current` / `stale` / `unverifiable` (`--json`), exits non-zero unless current, and cannot be combined with `--upgrade*`.
+- `--prerelease`: uv-style policy — `if-necessary` (default: prefer a release, fall back to a prerelease with a warning), `allow` (newest wins, prereleases included), `disallow` (only prereleases available is an error).
+- `--exclude-newer`: uv's flag. Versions published after the cutoff (day granularity) are treated as if they did not exist, so a resolution can be reproduced later; it is recorded in `[solve]` and a different cutoff is a different solve input.
+- `--force`: write the resolvable subset even when blockers remain. Without it, blockers are reported as a `Because …` derivation and `mcv.lock` is left untouched.
+- Entries nothing declares (local files, `--no-save` adds, modpack installs) are carried over, and files the new lock supersedes are recorded so `mcv sync` removes them.
+
+---
+
+## mcv pin
+
+Declare which Minecraft version and loader this instance runs (uv's `python pin`).
+
+```bash
+mcv pin <mc> [--loader <none|fabric|neoforge>] [--lock] [--dry-run] [--prerelease <if-necessary|allow|disallow>] [--exclude-newer <YYYY-MM-DD>]
+```
+
+Behavior:
+
+- Writes `mcv.toml` only, canonicalising `latest-release` / `26.x` against the version manifest. Backs up `mcv.toml` and `mcv.lock` to `.bak`.
+- `--lock`: additionally runs `mcv lock` (like `uv add`, which edits and resolves in one step).
+- `--dry-run`: solves against the new target and prints the report — who moves, who cannot follow, why, and what to remove — writing nothing. Exits non-zero when blockers exist.
+- Without `--lock`, `mcv.lock` is left out of date on purpose; `mcv lock --check` reports it.
 
 ---
 
@@ -182,8 +204,13 @@ Behavior:
 Synchronize and complete missing or corrupted instance files against `mcv.lock`.
 
 ```bash
-mcv sync
+mcv sync [--dry-run] [--locked]
 ```
+
+Options:
+
+- `--dry-run`: list what would be downloaded and deleted, touching nothing.
+- `--locked`: refuse to run when `mcv.lock` no longer matches `mcv.toml` (offline check).
 
 ---
 
@@ -257,9 +284,9 @@ mcv update [--check] [--target <mc|loader|mod|modpack>]
 
 Behavior:
 
-- `--check`: Reports available newer versions without modifying files.
-- `mcv update`: Upgrades every declared mod to the latest version within its range. Backs up the lockfile to `mcv.lock.bak` first.
-- `mcv update --target mc`: Moves the instance to the latest Minecraft release, then re-resolves the declared mods.
+- `--check`: Reports available newer versions without modifying files (a query, so it exits 0 even when updates exist; use `mcv lock --check` as the CI gate).
+- `mcv update`: `mcv lock --upgrade` followed by `mcv sync`, i.e. the same resolver as every other command. Backs up the lockfile to `mcv.lock.bak` first, and refuses to write anything when the upgrade has blockers.
+- `mcv update --target mc`: Moves the instance to the latest Minecraft release through the `pin --lock` path, so a mod that cannot follow is reported as a blocker and the lock is left unchanged instead of half-updated.
 - `mcv update --target loader`: Bumps the loader (Fabric/NeoForge) to the newest build for this Minecraft version.
 - `mcv update --target modpack`: Checks whether the installed Modrinth modpack has a newer release.
 

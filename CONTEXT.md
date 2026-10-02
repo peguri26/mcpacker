@@ -27,3 +27,19 @@ _Avoid_: Resolved-mod, pinned-jar
 **SideFilter**:
 An environment discriminator (`Client`, `Server`, `Both`) dictating which mod artifacts are materialized in a specific instance context.
 _Avoid_: Environment-rule, target-side
+
+**Target**:
+What a resolution is solved for: the Minecraft version, the loader, and the prerelease policy. The client/server dimension is deliberately *not* part of it — it is a marker in the lockfile.
+_Avoid_: Profile, settings, config
+
+**Universal lock**:
+One `mcv.lock` resolved independently of instance side, so the same lock serves a client and a dedicated server; `mcv sync` applies the side marker per instance. Follows uv's universal resolution.
+_Avoid_: Shared lock, server lock
+
+**Resolution**:
+The outcome of solving declared dependencies for a `Target`: the mods to install, the `Diagnostic`s explaining what could not be resolved, and the `Change`s relative to the current lock.
+_Avoid_: Solve, dependency-tree, plan
+
+**Diagnostic**:
+A severity-graded, attributed finding produced by a `Resolution`: what is wrong, which declared chain pulled it in, and how to fix it. A `Blocker` makes a resolution incomplete; an unverifiable fact is a `Warning`, never a silent pass.
+_Avoid_: Error, warning, log-line

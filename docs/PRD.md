@@ -38,12 +38,14 @@ Comparison with `uv`:
 - Fast interactive terminal search (`mcv search`) with fzf-style two-pane navigation.
 - Modpack export (`mcv export`) generating standard `.mrpack` archives.
 - Dedicated headless server lifecycle (`mcv server init` & `mcv server run`).
+- Target-driven resolution: changing the Minecraft version or loader re-resolves mods and reports what cannot follow, with attribution and a suggested fix. Dependency facts are three-valued — an unverifiable edge is reported, never silently treated as satisfied.
 
 ### Non-Goals
 
 - Complex desktop GUI windowing (distinct from HMCL/PCL2/Prism).
 - Legacy loaders (LiteLoader / legacyfabric / cleanroom).
 - QuickPlay, authlib-injector, or automatic crash dump AI analysis.
+- Promising that a resolution boots the game. Undeclarable conflicts (Mixin, registry, load order, resource overrides) are reported as heuristics and curated rules, never as guarantees; the promise is determinism, reproducibility and attribution.
 
 ---
 
