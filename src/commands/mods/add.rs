@@ -350,9 +350,9 @@ async fn identify(
         }
     }
 
-    // Modrinth does not know these bytes. CurseForge might — its lookup exists on its own API
-    // alone, so it is asked only when that route is the one in use.
-    if dl.curseforge.route == crate::mc::source::Route::Official {
+    // Modrinth does not know these bytes. CurseForge might — and both of its routes answer a
+    // fingerprint lookup now, so having a key is not what decides whether asking is possible.
+    if dl.curseforge.capabilities().hash_lookup {
         match std::fs::read(&jar.path) {
             Ok(bytes) => {
                 match crate::mc::curseforge::identify_by_bytes(dl, &bytes, &jar.sha1).await {

@@ -9,7 +9,7 @@ use crate::core::config::Config;
 use crate::util;
 
 use super::provider::{DownloadProvider, provider_for};
-use crate::mc::source::Route;
+use crate::mc::source::{Route, SourceId};
 
 /// The host CurseForge's API hands out for its files, and the host that actually serves them to a
 /// request without an API key.
@@ -86,6 +86,11 @@ const CURSEFORGE_API: &str = "https://api.curseforge.com/v1";
 const CURSEFORGE_MIRROR: &str = "https://mod.mcimirror.top/curseforge/v1";
 
 impl CurseForgeAccess {
+    /// What this route can be asked, for callers deciding whether asking is even possible.
+    pub fn capabilities(&self) -> crate::mc::source::Capabilities {
+        SourceId::CurseForge.capabilities(self.route)
+    }
+
     /// The one place that decides which route is in use, so the client and the report of what the
     /// install can do cannot disagree about it.
     pub fn from_config(cfg: &Config) -> Self {

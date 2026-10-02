@@ -1,9 +1,9 @@
 //! CurseForge metadata, mapped into the shape the rest of mcv already reads.
 //!
-//! CurseForge is not a second-class registry here: its files carry SHA-1 hashes, murmur2
-//! fingerprints, file dependencies and side tokens, which is everything the index layer needs. What
-//! it does not have is a route that always works — the official API wants a key, and the community
-//! mirror that needs none has no fingerprint endpoint — so the route is chosen once
+//! CurseForge is not a second-class registry here: its files carry SHA-1 hashes, fingerprints, file
+//! dependencies and side tokens, which is everything the index layer needs. Both routes answer
+//! fingerprint lookups as of October 2026 — the community mirror gained `/v1/fingerprints`, so no
+//! key is required — and the route is chosen once
 //! ([`crate::net::download::CurseForgeAccess`]) and advertised through
 //! [`crate::mc::source::Capabilities`].
 //!
@@ -76,8 +76,8 @@ struct File {
     file_date: String,
     #[serde(default)]
     file_length: i64,
-    /// MurmurHash2 of the file, as CurseForge computed it. Used to check that an "exact match"
-    /// really is the fingerprint we sent.
+    /// The CurseForge fingerprint of the file, as its API reports it. Used to check that an
+    /// "exact match" really is the fingerprint we sent.
     #[serde(default)]
     file_fingerprint: i64,
     /// Absent when the author disabled third-party distribution: lockable, not installable.
@@ -123,44 +123,48 @@ struct FileDependency {
     relation_type: u32,
 }
 
-/// CurseForge's file fingerprint: MurmurHash2 (32-bit) with seed 1, which is the hash its own
-/// launcher computes over a jar.
+/// CurseForge's file fingerprint.
 ///
-/// Written from the reference implementation's shape rather than a crate because it is the only
-/// hash in the project with a fixed seed and a signed-result convention attached to it, and both
-/// matter: a fingerprint is compared against a value CurseForge produced.
-pub fn murmur2(data: &[u8]) -> u32 {
-    const M: u32 = 0x5bd1_e995;
-    const R: u32 = 24;
+/// Not plain MurmurHash2. CurseForge hashes the file with **whitespace bytes skipped** (tab, LF, CR,
+/// space) and seeds with the count of the bytes that remain, so re-spacing a file does not change
+/// its identity. The reference is the C++ that CurseForge itself uses, mirrored at
+/// `meza/curseforge-fingerprint` (`src/addon/fingerprint.cpp`); the tests below carry that
+/// repository's two fixture vectors.
+///
+/// An earlier version of this was plain MurmurHash2 with the right seed and constants, which
+/// produced confident and completely wrong fingerprints for every real file. It survived a
+/// cross-check because the cross-check was written from the same misreading — a second
+/// implementation of a wrong idea proves only that the idea is wrong twice.
+pub fn file_fingerprint(data: &[u8]) -> u32 {
+    const MULTIPLEX: u32 = 1_540_483_477;
+    fn whitespace(byte: u8) -> bool {
+        matches!(byte, 9 | 10 | 13 | 32)
+    }
 
-    let len = data.len() as u32;
-    let mut h: u32 = 1 ^ len;
-    let mut i = 0usize;
-    while i + 4 <= data.len() {
-        let mut k = u32::from_le_bytes([data[i], data[i + 1], data[i + 2], data[i + 3]]);
-        k = k.wrapping_mul(M);
-        k ^= k >> R;
-        k = k.wrapping_mul(M);
-        h = h.wrapping_mul(M);
-        h ^= k;
-        i += 4;
+    let normalized = data.iter().filter(|b| !whitespace(**b)).count() as u32;
+    let mut hash: u32 = 1 ^ normalized;
+    let mut pending: u32 = 0;
+    let mut shift = 0u32;
+
+    for &byte in data {
+        if whitespace(byte) {
+            continue;
+        }
+        pending |= u32::from(byte) << shift;
+        shift += 8;
+        if shift == 32 {
+            let mixed = pending.wrapping_mul(MULTIPLEX);
+            let mixed = (mixed ^ (mixed >> 24)).wrapping_mul(MULTIPLEX);
+            hash = hash.wrapping_mul(MULTIPLEX) ^ mixed;
+            pending = 0;
+            shift = 0;
+        }
     }
-    // The tail is mixed in byte by byte, most significant first, as in the original.
-    let tail = &data[i..];
-    if tail.len() == 3 {
-        h ^= (tail[2] as u32) << 16;
+    if shift > 0 {
+        hash = (hash ^ pending).wrapping_mul(MULTIPLEX);
     }
-    if tail.len() >= 2 {
-        h ^= (tail[1] as u32) << 8;
-    }
-    if !tail.is_empty() {
-        h ^= tail[0] as u32;
-        h = h.wrapping_mul(M);
-    }
-    h ^= h >> 13;
-    h = h.wrapping_mul(M);
-    h ^= h >> 15;
-    h
+    let mixed = (hash ^ (hash >> 13)).wrapping_mul(MULTIPLEX);
+    mixed ^ (mixed >> 15)
 }
 
 /// Whether a fingerprint CurseForge reported is the hash we computed.
@@ -194,7 +198,7 @@ pub(crate) async fn identify_by_bytes(
     // Either route can answer this: the mirror gained `/v1/fingerprints`, so a key is no longer a
     // precondition for naming a jar. A route that cannot answer surfaces as a 404 from the request,
     // which the caller reports rather than swallows.
-    let hash = murmur2(data);
+    let hash = file_fingerprint(data);
     let body = fingerprints_body(hash);
     let matches: FingerprintMatches = post(dl, "/fingerprints", &body).await?;
     Ok(best_match(&matches, hash, sha1).and_then(|file| version_of(file.mod_id, file)))
@@ -564,35 +568,45 @@ mod tests {
     }
 
     #[test]
-    fn murmur2_matches_the_reference_implementation() {
-        // Vectors produced by the canonical Java MurmurHash2 (seed 1) that CurseForge's own tooling
-        // uses, including one whose unsigned value exceeds 2^31 — which is exactly the case the
-        // signed/unsigned convention has to survive.
-        let cases: [(&[u8], u32); 8] = [
-            (b"", 1540447798),
-            (b"a", 626045324),
-            (b"ab", 1692487918),
-            (b"abc", 1621425345),
-            (b"abcd", 3376380438),
-            (b"abcde", 3469237630),
-            (b"hello world", 2213174766),
-            (b"The quick brown fox jumps over the lazy dog", 504383975),
+    fn a_fingerprint_matches_the_reference_implementation() {
+        // The fixture vectors from meza/curseforge-fingerprint (its index.test.ts against
+        // src/addon/fingerprint.cpp, the C++ CurseForge uses). Both values sit above 2^31, so they
+        // pin the unsigned convention down at the same time.
+        let cases: [(&[u8], u32); 2] = [
+            (b"# This is the first test file\n", 3608199863),
+            (b"# This is the second test file\n", 3493718775),
         ];
         for (input, expected) in cases {
             assert_eq!(
-                murmur2(input),
+                file_fingerprint(input),
                 expected,
-                "murmur2 of {:?}",
+                "{:?}",
                 String::from_utf8_lossy(input)
             );
+            assert!(expected > 2_147_483_647, "the vector is in the high half");
         }
     }
 
     #[test]
+    fn whitespace_does_not_change_a_fingerprint() {
+        // CurseForge skips whitespace bytes before hashing, which is why a fingerprint survives
+        // re-spacing. Missing that step is what made every lookup answer "no match".
+        assert_eq!(
+            file_fingerprint(b"abc def\tghi\njkl\rmno"),
+            file_fingerprint(b"abcdefghijklmno")
+        );
+        // A real byte change still changes it.
+        assert_ne!(
+            file_fingerprint(b"abc def\tghi\njkl\rmno"),
+            file_fingerprint(b"abc def\tghi\njkl\rmnp")
+        );
+    }
+
+    #[test]
     fn a_fingerprint_is_sent_unsigned_even_though_it_can_be_read_signed() {
-        // "abcd" hashes into the high half. The API reports such hashes as large positive numbers,
-        // so a request carrying the signed reinterpretation asks about a file that does not exist.
-        let hash = murmur2(b"abcd");
+        // Both fixture vectors are above 2^31, and the API reports such values as large positive
+        // numbers: asking with the signed reinterpretation asks about a file that does not exist.
+        let hash = file_fingerprint(b"# This is the first test file\n");
         assert!(hash > 2_147_483_647, "the sample must be in the high half");
         let body = fingerprints_body(hash);
         assert_eq!(
@@ -601,8 +615,8 @@ mod tests {
             "sent unsigned: {body}"
         );
         // Reading is the tolerant direction: older tooling spells the same hash negative.
-        assert!(fingerprint_matches(3376380438, hash));
-        assert!(fingerprint_matches(-918586858, hash));
+        assert!(fingerprint_matches(3608199863, hash));
+        assert!(fingerprint_matches(3608199863 - 4_294_967_296, hash));
         assert!(!fingerprint_matches(0, hash));
     }
 

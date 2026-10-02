@@ -161,7 +161,8 @@ CF 官方分页上限（`index + pageSize <= 10,000`）与边界行为、CF 官�
 **2026-10 复验（重要更新）**：MCIM 已重写为 Rust 并补上了 `/curseforge/v1/fingerprints`（`POST`，`{game_id}` 变体也有），**所以指纹查询不再需要 key**：
 
 - `POST /curseforge/v1/fingerprints` body `{"fingerprints": [3381845377]}` → `{"data": {"exactMatches": [{"file": {...}, "id": <modId>, "latestFiles": [...]}], ...}}`，与官方同形。
-- 指纹是 **unsigned int64**：抽样的 50 个文件里 36 个 ≥ 2^31、无负数；同一份文件用 **signed** 形式（`-913121919`）查询会返回 0 命中，用 unsigned（`3381845377`）则命中且返回的 `hashes` 与本地 SHA-1 一致（已实测）。
+- 指纹是 **unsigned int64**：抽样的 50 个文件里 36 个 ≥ 2^31、无负数；同一份文件用 **signed** 形式查询会返回 0 命中，用 unsigned 则命中且返回的 `hashes` 与本地 SHA-1 一致（已实测）。
+- **算法不是普通 MurmurHash2**：它**跳过空白字节**（0x09/0x0A/0x0D/0x20），且初始长度用“非空白字节数”（`h = 1 ^ norm_len`），常数 `0x5bd1e995`，尾部与雪崩同 MurmurHash2。参考实现：<https://github.com/meza/curseforge-fingerprint>（`src/addon/fingerprint.cpp`，仓库自称是 CF 自己用的 C++）；其测试向量 `test1.md → 3608199863`、`test2.md → 3493718775` 可直接当单测向量。用错的算法（普通 MurmurHash2）会对每个真 jar 给出看似合理但不同的值，查询永远是 0 命中——**这类 bug 必须靠外部向量或真机验证，不能靠自写第二实现交叉验证**（同源误解会一起错）。
 
 **CDN 强制鉴权已成事实**（不只是趋势）：官方博客 2026-06-10 宣布、**7 月 16 日起生效**，`edge.forgecdn.net` 直连下载需 `x-api-key`。实测（无 key）：`edge.forgecdn.net/files/9027/820/...` 的 HEAD 返回 302、range GET 返回 **404**；同样路径换到 **`mediafilez.forgecdn.net` 返回 206**；MCIM 的 `/files/...` 也 302 到 `mediafilez` 并 206。即：免 key 下载仍然可行，但要换到官方 CDN 的另一个主机名。
 - 官方要求接入方**登记 User-Agent**（`mcmod-info-mirror/mcim-rust-api#12`），并发布了缓存日期语义文档（`/guide/semantics/freshness`）。
