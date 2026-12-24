@@ -1,6 +1,7 @@
 mod models;
 mod ops;
 mod parsers;
+mod sources;
 mod ui;
 mod utils;
 
@@ -39,7 +40,7 @@ struct Args {
         value_parser = verify_memory_format
     )]
     memory: String,
-    #[arg(long, default_value = "java")]
+    #[arg(long, default_value = "java", value_parser = verify_java_path)]
     java_path: String,
     #[arg(short, long, default_value = "10", value_parser = verify_parallel_count)]
     parallel: usize,
@@ -57,6 +58,20 @@ struct Args {
     skip_installer_verify: bool,
     #[arg(long)]
     installer_hash: Option<String>,
+    #[arg(
+        long,
+        value_enum,
+        default_value_t,
+        help = "CurseForge metadata and file source"
+    )]
+    curseforge_source: sources::CurseForgeSource,
+    #[arg(
+        long,
+        value_enum,
+        default_value_t,
+        help = "Forge and NeoForge installer download source"
+    )]
+    minecraft_source: sources::MinecraftSource,
     #[arg(long)]
     proxy: Option<String>,
 }
@@ -98,6 +113,14 @@ fn verify_memory_format(s: &str) -> Result<String, String> {
             "Invalid memory format: '{}'. Please use formats like '4G' or '4096M'",
             s
         ))
+    }
+}
+
+fn verify_java_path(s: &str) -> Result<String, String> {
+    if s.is_empty() || s.chars().any(|c| c.is_control() || c == '"') {
+        Err("Java executable path must not be empty or contain control characters or quotes".into())
+    } else {
+        Ok(s.to_owned())
     }
 }
 
@@ -183,6 +206,7 @@ async fn main() -> Result<()> {
                 &input,
                 args.filter_client,
                 args.proxy.as_deref(),
+                args.curseforge_source,
             )
             .await?;
             (ctx, mods)
@@ -201,6 +225,8 @@ async fn main() -> Result<()> {
     );
     print_info("Mods found", &mods.len().to_string());
 
+    let _output_lock = utils::OutputLock::acquire(&output)?;
+
     downloader::download_all(
         mods,
         output.clone(),
@@ -210,6 +236,9 @@ async fn main() -> Result<()> {
     )
     .await?;
 
+    print_step("Extracting overrides");
+    generator::extract_overrides(&input, &output, &context.override_dirs).await?;
+
     print_step("Installing Server Loader");
     let server_jar = installer::install_loader(
         &context,
@@ -218,6 +247,7 @@ async fn main() -> Result<()> {
         args.skip_installer_verify,
         args.installer_hash.as_deref(),
         args.proxy.as_deref(),
+        args.minecraft_source,
     )
     .await?;
     print_success(&format!("Loader installed: {}", server_jar));
@@ -225,7 +255,6 @@ async fn main() -> Result<()> {
     print_step("Generating Configuration");
     let script_name = generator::generate_server_files(
         &context,
-        &input,
         &output,
         &args.memory,
         &server_jar,

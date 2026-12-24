@@ -35,18 +35,18 @@ McPacker 是一个用 Rust 构建的快速、可靠的命令行工具，可以�
 - **启动脚本生成**：使用自定义内存和 Java 设置创建平台特定的启动脚本
 - **Jar 元数据提取**：从 `fabric.mod.json`、`mods.toml` 和旧版 `mcmod.info` 读取模组信息
 - **增量退避**：当可用时，使用多个下载 URL 的智能重试逻辑
-- **Content-Disposition 支持**：根据服务器标头自动重命名文件
+- **路径保留**：使用 Modrinth 声明的相对路径和 CurseForge 官方文件名
 
 ## 安装
 
 ### 从源码安装
 
-确保安装了 [Rust](https://www.rust-lang.org/tools/install) (1.75 或更高版本)，然后构建并安装：
+安装 [rustup](https://www.rust-lang.org/tools/install)，然后使用仓库指定的工具链和锁定的依赖构建并安装：
 
 ```bash
-git clone https://github.com/littlepenguin66/mcpacker.git
+git clone https://github.com/peguri26/mcpacker.git
 cd mcpacker
-cargo install --path .
+cargo install --locked --path .
 ```
 
 ### 从 Crates.io 安装
@@ -59,7 +59,7 @@ cargo install mcpacker
 
 ### 预构建二进制文件
 
-从 [releases 页面](https://github.com/littlepenguin66/mcpacker/releases) 下载适用于您的平台的最新版本。
+在[发行页面](https://github.com/peguri26/mcpacker/releases)查看是否提供适用于您平台的二进制文件。如果该版本没有二进制附件，请使用上面的 Cargo 安装方式。
 
 ## 使用
 
@@ -93,9 +93,11 @@ Options:
   --skip-hash                   跳过模组哈希验证
   --skip-installer-verify       跳过加载器安装程序哈希验证
   --installer-hash <HASH>       加载器安装程序的预期 SHA-1、SHA-256 或 SHA-512 哈希
+  --curseforge-source <SOURCE>  CurseForge 来源：auto、mcim、official [默认: auto]
+  --minecraft-source <SOURCE>   加载器来源：auto、official、bmclapi、lightspeed [默认: auto]
   --proxy <URL>                 HTTP/HTTPS 代理 URL
   -h, --help                    打印帮助
-  -v, --version                 打印版本
+  -V, --version                 打印版本
 ```
 
 ### 内存格式
@@ -141,10 +143,20 @@ mcpacker my-modpack.mrpack --accept-eula
 
 ### CurseForge 与客户端过滤
 
-处理 CurseForge 模组包并过滤仅客户端模组：
+处理 CurseForge 模组包并过滤仅客户端模组。默认 `auto` 在未配置密钥时选择 [MCIM](https://www.mcimirror.top/)，配置授权环境变量 `CURSEFORGE_API_KEY` 时使用官方 CurseForge API；也可以通过 `--curseforge-source mcim|official` 明确指定。**MCIM 尚待完成要求的[接入登记](https://www.mcimirror.top/guide/rules/register)，此版本在登记完成前不会发送 MCIM 请求。** 目前可通过 [CurseForge for Studios 开发者控制台](https://console.curseforge.com/) 获取授权密钥，使用官方来源。密钥只发送至官方 API 和 HTTPS CDN（`edge.forgecdn.net`），不向镜像或其他下载地址转发。
+
+MCIM 仅使用可用、明确允许第三方分发的 Minecraft 项目的缓存信息，授权记录须在七天内核查过，文件 ID、允许下载的 URL 及 SHA-1 校验值均须匹配。文件缺失或分发受限时报告错误，不猜测下载地址，不因官方拒绝访问而自动切换镜像。
 
 ```bash
-mcpacker my-curseforge-pack.zip --filter-client
+mcpacker my-curseforge-pack.zip --curseforge-source official --filter-client
+```
+
+### 加载器下载来源
+
+`--minecraft-source auto` 与 `bmclapi` 使用 [BMCLAPI](https://bmclapidoc.bangbang93.com/) 下载 Forge、NeoForge 安装器 JAR；`lightspeed` 明确选择 [MC 光速镜像](https://www.nodeloc.com/t/103161)，其可用性会变化；`official` 使用官方 Maven 仓库。镜像安装器须通过官方上游独立发布的摘要或用户显式提供的 `--installer-hash` 校验，镜像失败或不可用时回退官方来源。无法取得可信摘要或禁用校验时，仅使用官方来源。Fabric 与 Quilt 目前使用官方服务。此设置不镜像 Minecraft 游戏文件，也不控制 Java 安装器运行时的联网下载。
+
+```bash
+mcpacker my-modpack.mrpack --minecraft-source bmclapi
 ```
 
 ### 更新仅客户端模组缓存
@@ -175,11 +187,12 @@ McPacker 遵循简单的管道：
 
 1. **解析**：读取模组包文件并提取元数据（Minecraft 版本、加载器类型、模组列表）
 2. **过滤**：使用缓存的关键字匹配识别并可选排除仅客户端模组
-3. **下载**：并行获取所有服务器模组，使用进度条和哈希验证
-4. **安装**：下载并安装适当的服务器加载器（Fabric、Forge 等）
-5. **生成**：创建平台特定的启动脚本和配置文件
+3. **下载**：并行获取适用于服务器的文件，并验证哈希
+4. **覆盖文件**：应用通用及服务器专用覆盖文件
+5. **安装**：安装对应的服务器加载器
+6. **生成**：创建平台对应的启动脚本和配置文件
 
-该工具验证每个步骤，并在整个过程中提供清晰反馈。
+Modrinth 下载文件保留索引中的完整相对路径，包括非模组文件；先应用通用覆盖文件，再应用服务器专用覆盖文件，不使用客户端专用覆盖文件。CurseForge 使用清单声明的覆盖目录。转换期间独占输出目录，避免同时写入。
 
 ## 仅客户端模组过滤
 
@@ -200,7 +213,7 @@ McPacker 维护一个缓存的关键字列表，用于避免下载仅客户端�
 - 防止中间人攻击
 
 > [!WARNING]
-> 使用 `--skip-hash` 禁用验证，仅应用于故障排除。同样，`--skip-installer-verify` 绕过加载器安装程序验证。
+> 使用 `--skip-hash` 可禁用 Modrinth 和官方 CurseForge 下载的校验，仅应用于故障排除。MCIM 文件始终进行 SHA-1 校验。同样，`--skip-installer-verify` 绕过加载器安装程序验证。Quilt 默认使用官方安装器并按官方发布的 SHA-256 验证。
 
 ## 支持的加载器
 
@@ -261,7 +274,7 @@ McPacker 为您的平台生成适当的启动脚本：
 
 ## 要求
 
-- **Rust**：1.75 或更高版本（用于从源码构建）
+- **Rust**：在本仓库目录下，rustup 会选择 Rust 1.100.1。
 - **Java**：运行 Minecraft 服务器所需（版本取决于 Minecraft 版本）
   - Minecraft 1.17+：推荐 Java 17 或更高版本
   - Minecraft 1.16.5 及更早：Java 8 或 11
@@ -315,6 +328,6 @@ McPacker 从 Minecraft 模组生态系统中的两个优秀工具中汲取灵感
 
 如果您遇到问题或有疑问：
 
-1. 检查[故障排除部分](#troubleshooting)
-2. 搜索现有 [GitHub issues](https://github.com/littlepenguin66/mcpacker/issues)
+1. 检查[故障排除部分](#故障排除)
+2. 搜索现有 [GitHub issues](https://github.com/peguri26/mcpacker/issues)
 3. 使用您的设置和错误的详细信息打开新 issue

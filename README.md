@@ -41,18 +41,18 @@ Whether you're setting up a server for friends or managing multiple modded insta
 - **Start Script Generation**: Creates platform-specific startup scripts with custom memory and Java settings
 - **Jar Metadata Extraction**: Reads mod information from `fabric.mod.json`, `mods.toml`, and legacy `mcmod.info`
 - **Incremental Backoff**: Smart retry logic with multiple download URLs when available
-- **Content-Disposition Support**: Automatically renames files based on server headers
+- **Path Preservation**: Uses Modrinth’s declared relative paths and CurseForge’s official file names
 
 ## Installation
 
 ### From Source
 
-Ensure you have [Rust](https://www.rust-lang.org/tools/install) installed (1.75 or later), then build and install:
+Install [rustup](https://www.rust-lang.org/tools/install), then build with the repository's pinned toolchain and locked dependencies:
 
 ```bash
-git clone https://github.com/littlepenguin66/mcpacker.git
+git clone https://github.com/peguri26/mcpacker.git
 cd mcpacker
-cargo install --path .
+cargo install --locked --path .
 ```
 
 ### From Crates.io
@@ -65,7 +65,7 @@ cargo install mcpacker
 
 ### Pre-built Binaries
 
-Download the latest release from the [releases page](https://github.com/littlepenguin66/mcpacker/releases) for your platform.
+Check the [releases page](https://github.com/peguri26/mcpacker/releases) for binaries for your platform. If the release has no binary attached, use one of the Cargo installation methods above.
 
 ## Usage
 
@@ -99,9 +99,11 @@ Options:
   --skip-hash                   Skip mod hash verification
   --skip-installer-verify       Skip loader installer hash verification
   --installer-hash <HASH>       Expected SHA-1, SHA-256, or SHA-512 hash for loader installer
+  --curseforge-source <SOURCE>  CurseForge source: auto, mcim, official [default: auto]
+  --minecraft-source <SOURCE>   Loader source: auto, official, bmclapi, lightspeed [default: auto]
   --proxy <URL>                 HTTP/HTTPS proxy URL
   -h, --help                    Print help
-  -v, --version                 Print version
+  -V, --version                 Print version
 ```
 
 ### Memory Format
@@ -147,10 +149,20 @@ mcpacker my-modpack.mrpack --accept-eula
 
 ### CurseForge with Client Filtering
 
-Process a CurseForge modpack and filter out client-only mods:
+Process a CurseForge modpack and filter out client-only mods. The `auto` source selects [MCIM](https://www.mcimirror.top/) without a key and the official CurseForge API with an authorized `CURSEFORGE_API_KEY` environment variable. Explicitly select either with `--curseforge-source mcim|official`. **MCIM is awaiting its required [integration registration](https://www.mcimirror.top/guide/rules/register); this build sends no requests to MCIM until registration is complete.** For now, use an authorized key from the [CurseForge for Studios developer console](https://console.curseforge.com/) with the official source. The key is sent only to the official CurseForge API and HTTPS CDN (`edge.forgecdn.net`), never to mirror or other download hosts.
+
+MCIM uses cached metadata only for available Minecraft projects that explicitly permit third-party distribution and have a permission record no older than seven days. A matching file ID, an authorized download URL, and a SHA-1 checksum are required. Missing or restricted files are errors, not a reason to guess download URLs or switch away from an official access refusal.
 
 ```bash
-mcpacker my-curseforge-pack.zip --filter-client
+mcpacker my-curseforge-pack.zip --curseforge-source official --filter-client
+```
+
+### Loader download sources
+
+`--minecraft-source auto` and `bmclapi` use [BMCLAPI](https://bmclapidoc.bangbang93.com/) for Forge and NeoForge installer JARs. `lightspeed` explicitly selects [MC Lightspeed](https://www.nodeloc.com/t/103161), whose availability can vary, and `official` uses the official Maven repository. Mirror installers must match a digest obtained from the official upstream repository or the explicitly supplied `--installer-hash`; a failed or unavailable mirror falls back to the official source. If no upstream digest is available, or verification is disabled, only the official source is used. Fabric and Quilt currently use their official services. This setting does not mirror Minecraft game files or control network downloads made by the Java installer.
+
+```bash
+mcpacker my-modpack.mrpack --minecraft-source bmclapi
 ```
 
 ### Update Client-Only Mods Cache
@@ -181,11 +193,12 @@ McPacker follows a straightforward pipeline:
 
 1. **Parse**: Reads the modpack file and extracts metadata (Minecraft version, loader type, mod list)
 2. **Filter**: Identifies and optionally excludes client-only mods using cached keyword matching
-3. **Download**: Fetches all server mods in parallel with progress bars and hash verification
-4. **Install**: Downloads and installs the appropriate server loader (Fabric, Forge, etc.)
-5. **Generate**: Creates platform-specific start scripts and configuration files
+3. **Download**: Fetches server-compatible files with progress bars and hash verification
+4. **Overrides**: Applies the shared and server-specific pack files
+5. **Install**: Installs the selected server loader
+6. **Generate**: Creates platform-specific start scripts and configuration files
 
-The tool validates each step and provides clear feedback throughout the process.
+Modrinth downloads retain the full relative paths in their index, including non-mod files. Shared overrides are applied first, then server overrides; client overrides are ignored. CurseForge uses the override directory declared in its manifest. A conversion exclusively locks its output directory until completion.
 
 ## Client-Only Mod Filtering
 
@@ -206,7 +219,7 @@ By default, McPacker verifies downloaded files using SHA-1 or SHA-512 hashes pro
 - Protection against man-in-the-middle attacks
 
 > [!WARNING]
-> Using `--skip-hash` disables verification and should only be used for troubleshooting. Similarly, `--skip-installer-verify` bypasses loader installer verification.
+> Using `--skip-hash` disables verification for Modrinth and official CurseForge downloads and should only be used for troubleshooting. MCIM files always require a matching SHA-1. Similarly, `--skip-installer-verify` bypasses loader installer verification. Quilt uses the official installer and its published SHA-256 by default.
 
 ## Supported Loaders
 
@@ -267,7 +280,7 @@ McPacker generates appropriate start scripts for your platform:
 
 ## Requirements
 
-- **Rust**: 1.75 or later (for building from source)
+- **Rust**: rustup selects Rust 1.100.1 for this checkout.
 - **Java**: Required for running the Minecraft server (version depends on Minecraft version)
   - Minecraft 1.17+: Java 17 or later recommended
   - Minecraft 1.16.5 and earlier: Java 8 or 11
@@ -322,5 +335,5 @@ McPacker draws inspiration from two excellent tools in the Minecraft modding eco
 If you encounter issues or have questions:
 
 1. Check the [troubleshooting section](#troubleshooting)
-2. Search existing [GitHub issues](https://github.com/littlepenguin66/mcpacker/issues)
+2. Search existing [GitHub issues](https://github.com/peguri26/mcpacker/issues)
 3. Open a new issue with detailed information about your setup and the error

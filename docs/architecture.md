@@ -8,9 +8,9 @@ The main flow is:
 1. Parse CLI arguments.
 2. Refresh the client-only keyword cache when the selected flow needs it.
 3. Parse the input pack into a `ServerContext` and a list of `ModInfo` records.
-4. Download server-side mods into `mods/`.
-5. Install the selected server loader.
-6. Extract pack overrides and generate startup files.
+4. Lock the output directory and download server-side files to their declared paths.
+5. Apply the pack overrides.
+6. Install the selected server loader and generate startup files.
 
 The binary entry point lives in `src/main.rs` and orchestrates the whole pipeline.
 
@@ -23,6 +23,7 @@ The binary entry point lives in `src/main.rs` and orchestrates the whole pipelin
 - Minecraft version
 - loader type
 - loader version
+- ordered archive override directories
 
 It is produced by the parser layer and consumed by the installer and generator layers.
 
@@ -32,7 +33,8 @@ It is produced by the parser layer and consumed by the installer and generator l
 
 - display name
 - target file name
-- candidate download URLs
+- optional exact relative path, when specified by the Modrinth index
+- candidate download URLs and their explicit source origin
 - hash value and hash algorithm
 - side classification
 - required flag
@@ -63,11 +65,11 @@ The parser layer returns normalized data so downstream code does not need to car
 Responsible for the execution pipeline after parsing.
 
 - `downloader.rs`
-  Downloads mods, applies retries, verifies hashes when available, and skips resource packs.
+  Downloads files, applies retries, verifies hashes when available, and skips CurseForge resource packs. Modrinth paths are preserved.
 - `installer.rs`
   Installs Fabric, Quilt, Forge, or NeoForge server runtime artifacts.
 - `generator.rs`
-  Extracts `overrides/`, writes `eula.txt`, and creates startup scripts.
+  Extracts the ordered override directories, writes `eula.txt`, and creates startup scripts.
 - `utils.rs`
   Holds small operational helpers such as making scripts executable on Unix.
 
@@ -108,29 +110,28 @@ The parser layer produces a unified pair:
 - `Vec<ModInfo>`
 
 Modrinth parsing is mostly manifest-driven.
-CurseForge parsing is manifest-driven, but may also perform best-effort metadata lookups to resolve real file names for better filtering and naming.
+CurseForge parsing selects the official authenticated API or the MCIM adapter for file names, availability, permitted download URLs, and checksums. MCIM requests remain gated until required registration; its cached project data must affirm third-party distribution and be fresh.
 
 ## 4. Downloading
 
-The downloader creates `mods/`, builds a shared `reqwest::Client`, and processes downloads concurrently.
+The downloader preserves Modrinth file paths, uses `mods/` for CurseForge, and processes downloads concurrently through a shared client, applying CurseForge credentials only to the official HTTPS CDN.
 For each mod it:
 
 - resolves the best target filename it can find
 - skips files already present when hashes match
 - streams the response to disk
 - verifies SHA-1 or SHA-512 when the pack provides a hash
-- skips `.zip` artifacts that resolve to resource packs
+- skips CurseForge `.zip` artifacts that resolve to resource packs
 
 If any downloads fail, the command exits with an aggregate failure count.
 
 ## 5. Loader Installation
 
-Loader installation splits into two branches:
+Loader installation uses three routes:
 
-- Fabric and Quilt:
-  download a server jar directly.
-- Forge and NeoForge:
-  download an installer jar, optionally verify its hash, write an install script, and run the installer automatically.
+- Fabric: download a server launcher directly.
+- Quilt: fetch the official installer and checksum, run it in a clean staging directory for the selected Minecraft and Quilt versions, and verify the runtime before importing it.
+- Forge and NeoForge: select the official Maven repository, BMCLAPI, or the explicitly requested MC Lightspeed mirror. Verify mirror installers against a trusted upstream hash, fall back to official Maven if necessary, run in clean staging, and verify the generated startup artifacts.
 
 Installer hash verification supports SHA-1, SHA-256, and SHA-512.
 
@@ -138,11 +139,11 @@ Installer hash verification supports SHA-1, SHA-256, and SHA-512.
 
 The generator:
 
-- extracts files under `overrides/`
+- extracts the declared override directories in order
 - writes `eula.txt`
-- writes `start.bat` and `start.sh`, or reuses existing Forge-style `run.*` scripts when present
+- writes `start.bat` and `start.sh` using verified installer outputs
 
-For Forge and NeoForge, memory settings are appended to `user_jvm_args.txt` when needed.
+For modern Forge and NeoForge, startup scripts use the installed version’s argument files and the configured Java executable. The pack’s `user_jvm_args.txt` is preserved when supplied, and memory settings are appended when needed.
 
 ## Design Notes
 

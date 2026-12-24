@@ -1,19 +1,17 @@
 use crate::models::{LoaderType, ModInfo, ServerContext, SideType};
 use crate::parsers::filter;
+use crate::sources::{CurseForgeProvider, CurseForgeSource, DownloadOrigin, MCIM_API, USER_AGENT};
 use crate::ui::print_warn;
+use crate::utils::validate_relative_path;
 use anyhow::{Context, Result, bail};
+use chrono::{DateTime, Utc};
 use futures::StreamExt;
-use reqwest::{
-    Client,
-    cookie::Jar,
-    header::{HeaderMap, HeaderValue},
-};
+use reqwest::{Client, Url, header::HeaderValue};
 use serde::Deserialize;
-use std::collections::HashMap;
+use std::collections::HashSet;
 use std::fs::File;
 use std::io::Read;
 use std::path::Path;
-use std::sync::Arc;
 use std::time::Duration;
 use zip::ZipArchive;
 
@@ -21,7 +19,6 @@ use zip::ZipArchive;
 struct Manifest {
     minecraft: MinecraftInfo,
     files: Vec<ManifestFile>,
-    #[allow(dead_code)]
     overrides: String,
 }
 
@@ -53,17 +50,58 @@ struct CfFileResponse {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct CfFileData {
-    #[serde(rename = "fileName")]
+    id: u32,
+    #[serde(default)]
+    game_id: Option<u32>,
+    #[serde(default, rename = "sync_at")]
+    sync_at: Option<String>,
+    mod_id: u32,
+    is_available: bool,
     file_name: String,
+    download_url: Option<String>,
+    #[serde(default)]
+    hashes: Vec<CfFileHash>,
 }
 
-const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
+#[derive(Debug, Deserialize)]
+struct CfFileHash {
+    algo: u8,
+    value: String,
+}
+
+#[derive(Deserialize)]
+struct CfDownloadUrl {
+    data: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct McimProjectResponse {
+    data: McimProject,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct McimProject {
+    id: u32,
+    game_id: u32,
+    is_available: Option<bool>,
+    allow_mod_distribution: Option<bool>,
+    #[serde(rename = "sync_at")]
+    sync_at: Option<String>,
+    #[serde(rename = "checked_at")]
+    checked_at: Option<String>,
+}
+
+const API_ROOT: &str = "https://api.curseforge.com/v1";
+const API_KEY_ENV: &str = "CURSEFORGE_API_KEY";
 
 pub async fn parse_curseforge(
     path: &Path,
     filter_client: bool,
     proxy: Option<&str>,
+    source: CurseForgeSource,
 ) -> Result<(ServerContext, Vec<ModInfo>)> {
     let file = File::open(path).with_context(|| format!("Failed to open file: {:?}", path))?;
     let mut archive = ZipArchive::new(file).with_context(|| "Failed to open zip archive")?;
@@ -78,6 +116,8 @@ pub async fn parse_curseforge(
     let manifest: Manifest =
         serde_json::from_str(&json_content).with_context(|| "Failed to parse manifest.json")?;
 
+    let override_dir = manifest.overrides.trim_end_matches('/').to_owned();
+    validate_relative_path(&override_dir)?;
     let mc_version = manifest.minecraft.version;
 
     let primary_loader = manifest
@@ -119,190 +159,413 @@ pub async fn parse_curseforge(
         minecraft_version: mc_version,
         loader_type,
         loader_version,
+        override_dirs: vec![override_dir],
     };
 
-    let mut mods = Vec::new();
     let keywords = if filter_client {
         filter::client_only_keywords()
     } else {
         Vec::new()
     };
-
     if filter_client && keywords.is_empty() {
         print_warn("Client-only filter list is empty; CurseForge filtering may be incomplete.");
     }
 
-    let resolution = if filter_client && !keywords.is_empty() {
-        resolve_cf_file_names(&manifest.files, proxy).await?
-    } else {
-        ResolutionState::default()
-    };
-
-    if let Some(message) = partial_filter_warning(filter_client, resolution.failed) {
-        print_warn(&message);
+    if manifest.files.is_empty() {
+        return Ok((server_context, Vec::new()));
     }
-
-    for file in manifest.files {
-        let resolved_file_name = resolution
-            .file_names
-            .get(&(file.project_id, file.file_id))
-            .map(String::as_str);
-
-        let Some(mod_info) = build_mod_info(&file, resolved_file_name, &keywords, filter_client)
-        else {
-            continue;
-        };
-
-        mods.push(mod_info);
+    let provider =
+        source.resolve(std::env::var(API_KEY_ENV).is_ok_and(|key| !key.trim().is_empty()));
+    provider.ensure_registered()?;
+    let client = build_metadata_client(proxy)?;
+    crate::ui::print_info("CurseForge source", provider.label());
+    if provider == CurseForgeProvider::Mcim {
+        let files =
+            resolve_mcim(&client, MCIM_API, manifest.files, &keywords, filter_client).await?;
+        return Ok((server_context, files));
     }
+    let api_key = read_api_key()?;
+    let mods = futures::stream::iter(manifest.files)
+        .map(|file| {
+            let client = &client;
+            let api_key = &api_key;
+            let keywords = &keywords;
+            async move {
+                let mut data = fetch_cf_file(client, api_key, &file).await?;
+                if filter_client && filter::is_client_only_name(&data.file_name, keywords) {
+                    return Ok(None);
+                }
+                if !data.is_available {
+                    bail!(
+                        "CurseForge file {} / {} is not available for download",
+                        file.project_id,
+                        file.file_id
+                    );
+                }
+                if data.download_url.as_ref().is_none_or(|url| url.is_empty()) {
+                    data.download_url = fetch_cf_download_url(client, api_key, &file).await?;
+                }
+                build_mod_info(&file, data).map(Some)
+            }
+        })
+        .buffer_unordered(10)
+        .collect::<Vec<Result<Option<ModInfo>>>>()
+        .await
+        .into_iter()
+        .collect::<Result<Vec<Option<ModInfo>>>>()?
+        .into_iter()
+        .flatten()
+        .collect();
 
     Ok((server_context, mods))
 }
 
-#[derive(Default)]
-struct ResolutionState {
-    file_names: HashMap<(u32, u32), String>,
-    failed: usize,
+pub(crate) fn read_api_key() -> Result<HeaderValue> {
+    api_key_header(std::env::var(API_KEY_ENV).ok())
 }
 
-async fn resolve_cf_file_names(
-    files: &[ManifestFile],
-    proxy: Option<&str>,
-) -> Result<ResolutionState> {
-    let client = build_metadata_client(proxy)?;
-    let _ = client.get("https://www.curseforge.com").send().await;
-
-    let resolved = futures::stream::iter(files.iter().map(|file| {
-        let client = client.clone();
-        async move {
-            Ok::<_, anyhow::Error>(
-                fetch_cf_file_name(&client, file.project_id, file.file_id)
-                    .await
-                    .map(|file_name| ((file.project_id, file.file_id), file_name)),
-            )
-        }
-    }))
-    .buffer_unordered(10)
-    .collect::<Vec<_>>()
-    .await;
-
-    let mut state = ResolutionState {
-        file_names: HashMap::with_capacity(files.len()),
-        failed: 0,
-    };
-    for entry in resolved {
-        match entry? {
-            Ok(((project_id, file_id), file_name)) => {
-                state.file_names.insert((project_id, file_id), file_name);
-            }
-            Err(_) => state.failed += 1,
-        }
-    }
-
-    Ok(state)
+fn api_key_header(value: Option<String>) -> Result<HeaderValue> {
+    let value = value.filter(|value| !value.trim().is_empty())
+        .context("CurseForge manifest downloads require CURSEFORGE_API_KEY (obtain an authorized key from the CurseForge for Studios developer console)")?;
+    let mut header = HeaderValue::from_str(&value)
+        .map_err(|_| anyhow::anyhow!("Invalid CURSEFORGE_API_KEY header value"))?;
+    header.set_sensitive(true);
+    Ok(header)
 }
 
 fn build_metadata_client(proxy: Option<&str>) -> Result<Client> {
-    let jar = Arc::new(Jar::default());
-
-    let mut headers = HeaderMap::new();
-    headers.insert(
-        "Referer",
-        HeaderValue::from_static("https://www.curseforge.com/"),
-    );
-    headers.insert(
-        "Origin",
-        HeaderValue::from_static("https://www.curseforge.com"),
-    );
-
     let mut client_builder = Client::builder()
-        .redirect(reqwest::redirect::Policy::limited(10))
-        .cookie_provider(jar)
+        .redirect(reqwest::redirect::Policy::none())
         .user_agent(USER_AGENT)
-        .tcp_nodelay(true)
-        .pool_max_idle_per_host(10)
-        .pool_idle_timeout(Duration::from_secs(15))
         .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(20))
-        .default_headers(headers);
-
+        .timeout(Duration::from_secs(20));
     if let Some(proxy_url) = proxy {
-        let proxy = reqwest::Proxy::all(proxy_url)
-            .with_context(|| format!("Invalid proxy URL: {}", proxy_url))?;
-        client_builder = client_builder.proxy(proxy);
+        client_builder = client_builder.proxy(
+            reqwest::Proxy::all(proxy_url).map_err(|_| anyhow::anyhow!("Invalid proxy URL"))?,
+        );
     }
-
     client_builder.build().map_err(Into::into)
 }
 
-async fn fetch_cf_file_name(client: &Client, project_id: u32, file_id: u32) -> Result<String> {
-    let meta_url = format!(
-        "https://www.curseforge.com/api/v1/mods/{}/files/{}",
-        project_id, file_id
-    );
+fn cf_file_endpoint(file: &ManifestFile) -> String {
+    format!("{API_ROOT}/mods/{}/files/{}", file.project_id, file.file_id)
+}
 
-    let response = client
-        .get(&meta_url)
+fn api_file_request(
+    client: &Client,
+    api_key: &HeaderValue,
+    file: &ManifestFile,
+    download_url: bool,
+) -> reqwest::RequestBuilder {
+    let mut endpoint = cf_file_endpoint(file);
+    if download_url {
+        endpoint.push_str("/download-url");
+    }
+    client
+        .get(endpoint)
         .header("Accept", "application/json")
+        .header("x-api-key", api_key.clone())
+}
+
+async fn fetch_cf_file(
+    client: &Client,
+    api_key: &HeaderValue,
+    file: &ManifestFile,
+) -> Result<CfFileData> {
+    let response = api_file_request(client, api_key, file, false)
         .send()
         .await
         .with_context(|| {
             format!(
-                "Failed to resolve CurseForge metadata for project {} file {}",
-                project_id, file_id
+                "Failed to resolve CurseForge project {} file {}",
+                file.project_id, file.file_id
             )
         })?;
-
     if !response.status().is_success() {
         bail!(
-            "Failed to resolve CurseForge metadata for project {} file {}: {}",
-            project_id,
-            file_id,
+            "CurseForge metadata request failed for project {} file {}: HTTP {} (check API access and file availability)",
+            file.project_id,
+            file.file_id,
             response.status()
         );
     }
-
-    let json = response.json::<CfFileResponse>().await.with_context(|| {
-        format!(
-            "Failed to decode CurseForge metadata for project {} file {}",
-            project_id, file_id
-        )
-    })?;
-
-    Ok(json.data.file_name)
+    let result: CfFileResponse = response
+        .json()
+        .await
+        .context("Invalid CurseForge file metadata")?;
+    validate_file_identity(file, &result.data)?;
+    Ok(result.data)
 }
 
-fn build_mod_info(
+async fn fetch_cf_download_url(
+    client: &Client,
+    api_key: &HeaderValue,
     file: &ManifestFile,
-    resolved_file_name: Option<&str>,
+) -> Result<Option<String>> {
+    let response = api_file_request(client, api_key, file, true).send().await?;
+    if !response.status().is_success() {
+        bail!(
+            "CurseForge refused the download URL for project {} file {}: HTTP {}; obtain the file through an authorized distribution channel",
+            file.project_id,
+            file.file_id,
+            response.status()
+        );
+    }
+    let result: CfDownloadUrl = response
+        .json()
+        .await
+        .context("Invalid CurseForge download URL response")?;
+    Ok(result.data)
+}
+
+fn mcim_api_request(client: &Client, api_root: &str, endpoint: &str) -> reqwest::RequestBuilder {
+    client
+        .get(format!("{api_root}/{endpoint}"))
+        .header("Accept", "application/json")
+}
+
+async fn mcim_get<T: serde::de::DeserializeOwned>(
+    client: &Client,
+    api_root: &str,
+    endpoint: &str,
+) -> Result<T> {
+    let response = mcim_api_request(client, api_root, endpoint)
+        .send()
+        .await
+        .map_err(reqwest::Error::without_url)
+        .context("MCIM metadata request failed")?;
+    let status = response.status();
+    if status == reqwest::StatusCode::NOT_FOUND {
+        bail!(
+            "MCIM cache miss (404). The mirror queues missing records; retry later or explicitly use --curseforge-source official with an authorized key."
+        );
+    }
+    if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+        bail!("MCIM rate limit (429). Please retry later.");
+    }
+    if !status.is_success() {
+        bail!("MCIM metadata request failed: HTTP {}", status);
+    }
+    response
+        .json()
+        .await
+        .map_err(reqwest::Error::without_url)
+        .context("Invalid MCIM metadata")
+}
+
+fn cached_time(value: Option<&str>, now: DateTime<Utc>) -> Result<DateTime<Utc>> {
+    let value = value.context("MCIM cache timestamp is missing")?;
+    let stamp = DateTime::parse_from_rfc3339(value)
+        .context("Invalid MCIM cache timestamp")?
+        .with_timezone(&Utc);
+    if stamp > now + chrono::Duration::minutes(5) {
+        bail!("MCIM cache timestamp is in the future");
+    }
+    Ok(stamp)
+}
+
+fn validate_mcim_project(
+    project_id: u32,
+    project: &McimProject,
+    now: DateTime<Utc>,
+) -> Result<DateTime<Utc>> {
+    if project.id != project_id
+        || project.game_id != 432
+        || project.is_available != Some(true)
+        || project.allow_mod_distribution != Some(true)
+    {
+        bail!(
+            "MCIM project {} does not affirmatively permit available third-party Minecraft distribution; use an authorized source",
+            project_id
+        );
+    }
+    let stamp = cached_time(
+        project.checked_at.as_deref().or(project.sync_at.as_deref()),
+        now,
+    )?;
+    if now - stamp > chrono::Duration::days(7) {
+        bail!(
+            "MCIM project {} distribution metadata is older than 7 days; use the official CurseForge API to confirm",
+            project_id
+        );
+    }
+    Ok(stamp)
+}
+
+fn mcim_download_url(url: &str, file_id: u32, filename: &str) -> Result<String> {
+    let mut parsed = Url::parse(url).context("Invalid MCIM upstream download URL")?;
+    if parsed.scheme() != "https"
+        || parsed.port_or_known_default() != Some(443)
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        bail!("MCIM requires an unsigned public HTTPS CDN URL");
+    }
+    let segments: Vec<_> = parsed
+        .path_segments()
+        .context("Invalid MCIM CDN path")?
+        .collect();
+    if segments.len() != 4
+        || segments[0] != "files"
+        || segments[1].parse::<u32>().ok() != Some(file_id / 1000)
+        || segments[2].parse::<u32>().ok() != Some(file_id % 1000)
+        || urlencoding::decode(segments[3]).ok().as_deref() != Some(filename)
+    {
+        bail!("MCIM upstream URL does not match the manifest file ID and filename");
+    }
+    match parsed.host_str() {
+        Some("edge.forgecdn.net") => {
+            parsed
+                .set_host(Some("mod.mcimirror.top"))
+                .map_err(|_| anyhow::anyhow!("Invalid MCIM mirror URL"))?;
+        }
+        Some("mediafilez.forgecdn.net") => {}
+        _ => bail!("MCIM upstream file is not on a documented CurseForge CDN"),
+    }
+    Ok(parsed.to_string())
+}
+
+fn build_mcim_mod_info(
+    file: &ManifestFile,
+    mut data: CfFileData,
+    now: DateTime<Utc>,
+) -> Result<ModInfo> {
+    validate_file_identity(file, &data)?;
+    if data.game_id != Some(432) || !data.is_available {
+        bail!(
+            "MCIM file {} is not an available Minecraft file",
+            file.file_id
+        );
+    }
+    cached_time(data.sync_at.as_deref(), now)?;
+    let url = data.download_url.as_deref().filter(|url| !url.is_empty())
+        .context("MCIM cache has no permitted upstream download URL; do not substitute a guessed file URL")?;
+    data.download_url = Some(mcim_download_url(url, file.file_id, &data.file_name)?);
+    let mut info = build_mod_info(file, data)?;
+    if info.hash.is_empty() {
+        bail!(
+            "MCIM file {} has no SHA-1 checksum; use an authorized source with integrity metadata",
+            file.file_id
+        );
+    }
+    info.download_origin = DownloadOrigin::Mcim;
+    Ok(info)
+}
+
+async fn resolve_mcim(
+    client: &Client,
+    api_root: &str,
+    files: Vec<ManifestFile>,
     keywords: &[String],
     filter_client: bool,
-) -> Option<ModInfo> {
-    let (default_name, temp_file_name, download_urls) =
-        resolve_cf_file_multi_mirror(file.project_id, file.file_id);
-    let file_name = resolved_file_name.unwrap_or(&temp_file_name).to_string();
-    let display_name = resolved_file_name
-        .map(display_name_from_file_name)
-        .unwrap_or(default_name);
-    let side = if filter_client
-        && resolved_file_name.is_some_and(|name| filter::is_client_only_name(name, keywords))
-    {
-        SideType::Client
-    } else {
-        SideType::Both
-    };
+) -> Result<Vec<ModInfo>> {
+    let selected = futures::stream::iter(files)
+        .map(|file| async move {
+            let result: CfFileResponse = mcim_get(
+                client,
+                api_root,
+                &format!("mods/{}/files/{}", file.project_id, file.file_id),
+            )
+            .await?;
+            validate_file_identity(&file, &result.data)?;
+            if filter_client && filter::is_client_only_name(&result.data.file_name, keywords) {
+                return Ok(None);
+            }
+            Ok(Some((file, result.data)))
+        })
+        .buffer_unordered(4)
+        .collect::<Vec<Result<Option<(ManifestFile, CfFileData)>>>>()
+        .await
+        .into_iter()
+        .collect::<Result<Vec<_>>>()?
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>();
 
-    if side == SideType::Client {
-        return None;
+    let projects = selected
+        .iter()
+        .map(|(file, _)| file.project_id)
+        .collect::<HashSet<_>>();
+    let now = Utc::now();
+    let timestamps = futures::stream::iter(projects)
+        .map(|id| async move {
+            let result: McimProjectResponse =
+                mcim_get(client, api_root, &format!("mods/{}", id)).await?;
+            validate_mcim_project(id, &result.data, now)
+        })
+        .buffer_unordered(4)
+        .collect::<Vec<Result<DateTime<Utc>>>>()
+        .await
+        .into_iter()
+        .collect::<Result<Vec<_>>>()?;
+    if let Some(oldest) = timestamps.iter().min() {
+        crate::ui::print_info(
+            "MCIM oldest project permission timestamp",
+            &oldest.to_rfc3339(),
+        );
     }
+    selected
+        .into_iter()
+        .map(|(file, data)| build_mcim_mod_info(&file, data, now))
+        .collect()
+}
 
-    Some(ModInfo {
-        name: display_name,
-        file_name,
-        download_urls,
-        hash: String::new(),
-        hash_algo: "none".to_string(),
-        side,
+fn validate_file_identity(file: &ManifestFile, data: &CfFileData) -> Result<()> {
+    if data.id != file.file_id || data.mod_id != file.project_id {
+        bail!(
+            "CurseForge returned unexpected file identity for project {} file {}",
+            file.project_id,
+            file.file_id
+        );
+    }
+    if data.file_name.is_empty() {
+        bail!("CurseForge returned an empty filename");
+    }
+    Ok(())
+}
+
+fn build_mod_info(file: &ManifestFile, data: CfFileData) -> Result<ModInfo> {
+    validate_file_identity(file, &data)?;
+    if !data.is_available {
+        bail!(
+            "CurseForge file {} / {} is not available for download",
+            file.project_id,
+            file.file_id
+        );
+    }
+    let url = data.download_url.filter(|url| !url.is_empty())
+        .with_context(|| format!("CurseForge did not provide a permitted download URL for project {} file {}; obtain the file through an authorized distribution channel", file.project_id, file.file_id))?;
+    let parsed = Url::parse(&url)?;
+    if parsed.scheme() != "https" || !parsed.username().is_empty() || parsed.password().is_some() {
+        bail!("CurseForge returned an invalid download URL");
+    }
+    let hash = match data.hashes.into_iter().find(|hash| hash.algo == 1) {
+        Some(hash) => {
+            if hash.value.len() != 40 || !hash.value.bytes().all(|c| c.is_ascii_hexdigit()) {
+                bail!("CurseForge returned an invalid SHA-1 checksum");
+            }
+            hash.value
+        }
+        None => {
+            print_warn(&format!(
+                "CurseForge did not provide a SHA-1 checksum for project {} file {}",
+                file.project_id, file.file_id
+            ));
+            String::new()
+        }
+    };
+    let hash_algo = if hash.is_empty() { "none" } else { "sha1" };
+    Ok(ModInfo {
+        name: display_name_from_file_name(&data.file_name),
+        file_name: data.file_name,
+        relative_path: None,
+        download_origin: DownloadOrigin::CurseForgeOfficial,
+        download_urls: vec![url],
+        hash,
+        hash_algo: hash_algo.into(),
+        side: SideType::Both,
         is_required: file.required,
     })
 }
@@ -314,36 +577,32 @@ fn display_name_from_file_name(file_name: &str) -> String {
         .unwrap_or_else(|| file_name.to_string())
 }
 
-fn partial_filter_warning(filter_client: bool, failed: usize) -> Option<String> {
-    if filter_client && failed > 0 {
-        Some(format!(
-            "Failed to resolve metadata for {} CurseForge files; client-only filtering may be incomplete.",
-            failed
-        ))
-    } else {
-        None
-    }
-}
-
-fn resolve_cf_file_multi_mirror(project_id: u32, file_id: u32) -> (String, String, Vec<String>) {
-    let name = format!("CF-{}", project_id);
-    let temp_file_name = format!("{}.jar", file_id);
-
-    let api_url = format!(
-        "https://www.curseforge.com/api/v1/mods/{}/files/{}/download",
-        project_id, file_id
-    );
-
-    let urls = vec![api_url];
-
-    (name, temp_file_name, urls)
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{
-        ManifestFile, build_mod_info, display_name_from_file_name, partial_filter_warning,
-    };
+    use super::{CfFileData, ManifestFile, build_mod_info, display_name_from_file_name};
+    use crate::sources::CurseForgeSource;
+
+    #[tokio::test]
+    async fn uses_manifest_override_directory_and_rejects_invalid_root() {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, root, valid) in [
+            ("custom.zip", "custom/root", true),
+            ("invalid.zip", "../outside", false),
+        ] {
+            let path = dir.path().join(name);
+            let manifest = format!(
+                r#"{{"minecraft":{{"version":"1.20.1",
+                "modLoaders":[{{"id":"forge-47.3.0","primary":true}}]}},"files":[],"overrides":"{root}"}}"#
+            );
+            crate::utils::write_fixture_archive(&path, &[("manifest.json", manifest.as_bytes())]);
+            let result = super::parse_curseforge(&path, false, None, CurseForgeSource::Auto).await;
+            if valid {
+                assert_eq!(result.unwrap().0.override_dirs, ["custom/root"]);
+            } else {
+                assert!(result.is_err());
+            }
+        }
+    }
 
     #[test]
     fn strips_extension_from_resolved_file_name() {
@@ -353,45 +612,227 @@ mod tests {
         );
     }
 
-    #[test]
-    fn filters_client_only_curseforge_mods_when_name_is_resolved() {
-        let file = ManifestFile {
+    fn metadata_fixture() -> CfFileData {
+        serde_json::from_str(&format!(r#"{{"id":1234567,"modId":394468,"isAvailable":true,
+            "fileName":"Sodium-Fabric-0.5.0+mc1.20.1.jar","downloadUrl":"https://example.invalid/mod.jar",
+            "hashes":[{{"algo":1,"value":"{}"}}]}}"#, "a".repeat(40))).unwrap()
+    }
+
+    fn manifest_file() -> ManifestFile {
+        ManifestFile {
             project_id: 394468,
             file_id: 1234567,
             required: true,
-        };
-        let keywords = vec!["sodium".to_string()];
+        }
+    }
 
-        assert!(
-            build_mod_info(
-                &file,
-                Some("Sodium-Fabric-0.5.0+mc1.20.1.jar"),
-                &keywords,
-                true
-            )
-            .is_none()
+    #[test]
+    fn mcim_preserves_authorized_file_url_and_requires_fresh_distribution_permission() {
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-24T00:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let mut project: super::McimProject = serde_json::from_str(r#"{"id":394468,"gameId":432,"isAvailable":true,"allowModDistribution":true,"sync_at":"2026-12-01T00:00:00Z","checked_at":"2026-12-23T00:00:00Z"}"#).unwrap();
+        assert!(super::validate_mcim_project(394468, &project, now).is_ok());
+        project.allow_mod_distribution = Some(false);
+        assert!(super::validate_mcim_project(394468, &project, now).is_err());
+        project.allow_mod_distribution = Some(true);
+        project.checked_at = None;
+        assert!(super::validate_mcim_project(394468, &project, now).is_err());
+
+        let mut data = metadata_fixture();
+        data.game_id = Some(432);
+        data.sync_at = Some("2026-12-01T00:00:00Z".into());
+        data.download_url = Some(format!(
+            "https://edge.forgecdn.net/files/1234/567/{}",
+            data.file_name
+        ));
+        let info = super::build_mcim_mod_info(&manifest_file(), data, now).unwrap();
+        assert_eq!(info.download_origin, crate::sources::DownloadOrigin::Mcim);
+        assert!(info.download_urls[0].starts_with("https://mod.mcimirror.top/files/1234/567/"));
+        assert_eq!(info.hash, "a".repeat(40));
+
+        let url = "https://mediafilez.forgecdn.net/files/1234/567/mod.jar";
+        assert_eq!(
+            super::mcim_download_url(url, 1234567, "mod.jar").unwrap(),
+            url
         );
+        for invalid in [
+            "https://edge.forgecdn.net/files/1234/568/mod.jar",
+            "https://edge.forgecdn.net/files/1234/567/other.jar",
+            "https://edge.forgecdn.net/files/1234/567/mod.jar?api-key=secret",
+            "https://unguarded.example.invalid/files/1234/567/mod.jar",
+        ] {
+            assert!(super::mcim_download_url(invalid, 1234567, "mod.jar").is_err());
+        }
+        let mut missing = metadata_fixture();
+        missing.game_id = Some(432);
+        missing.sync_at = Some("2026-12-23T00:00:00Z".into());
+        missing.download_url = None;
+        assert!(super::build_mcim_mod_info(&manifest_file(), missing, now).is_err());
     }
 
     #[test]
-    fn keeps_unresolved_entries_even_when_filtering_is_enabled() {
-        let file = ManifestFile {
-            project_id: 394468,
-            file_id: 1234567,
-            required: true,
-        };
-        let keywords = vec!["sodium".to_string()];
+    fn mcim_requests_do_not_contain_official_api_key() {
+        let client = super::build_metadata_client(None).unwrap();
+        let request = super::mcim_api_request(
+            &client,
+            crate::sources::MCIM_API,
+            "mods/394468/files/1234567",
+        )
+        .build()
+        .unwrap();
+        assert_eq!(request.url().host_str(), Some("mod.mcimirror.top"));
+        assert!(!request.headers().contains_key("x-api-key"));
+    }
 
-        let mod_info = build_mod_info(&file, None, &keywords, true).unwrap();
+    async fn fixture_server(
+        replies: Vec<(&'static str, &'static str, String)>,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let worker = tokio::spawn(async move {
+            for (path, status, body) in replies {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    request.push(stream.read_u8().await.unwrap());
+                }
+                let request = String::from_utf8(request).unwrap().to_ascii_lowercase();
+                assert!(request.starts_with(&format!("get {path} ")));
+                assert!(!request.contains("x-api-key"));
+                assert!(request.contains(&format!("user-agent: {}", crate::sources::USER_AGENT)));
+                stream
+                    .write_all(format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes())
+                    .await
+                    .unwrap();
+            }
+        });
+        (base, worker)
+    }
 
-        assert_eq!(mod_info.name, "CF-394468");
-        assert_eq!(mod_info.file_name, "1234567.jar");
+    #[tokio::test]
+    async fn resolves_mcim_fixture_and_rejects_restricted_or_missing_metadata() {
+        use serde_json::json;
+        let now = chrono::Utc::now().to_rfc3339();
+        let file = json!({"data":{"id":1234567,"modId":394468,"gameId":432,
+            "isAvailable":true,"fileName":"test.jar","sync_at":now,
+            "downloadUrl":"https://edge.forgecdn.net/files/1234/567/test.jar",
+            "hashes":[{"algo":1,"value":"a".repeat(40)}]}})
+        .to_string();
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .user_agent(crate::sources::USER_AGENT)
+            .timeout(std::time::Duration::from_secs(5))
+            .build()
+            .unwrap();
+        for allowed in [true, false] {
+            let (base, worker) = fixture_server(vec![
+                ("/mods/394468/files/1234567", "200 OK", file.clone()),
+                (
+                    "/mods/394468",
+                    "200 OK",
+                    json!({"data":{"id":394468,"gameId":432,
+                    "isAvailable":true,"allowModDistribution":allowed,"checked_at":now}})
+                    .to_string(),
+                ),
+            ])
+            .await;
+            let result =
+                super::resolve_mcim(&client, &base, vec![manifest_file()], &[], false).await;
+            worker.await.unwrap();
+            if allowed {
+                let mods = result.unwrap();
+                assert_eq!(mods.len(), 1);
+                assert_eq!(mods[0].file_name, "test.jar");
+                assert_eq!(
+                    mods[0].download_urls,
+                    ["https://mod.mcimirror.top/files/1234/567/test.jar"]
+                );
+            } else {
+                assert!(
+                    result
+                        .unwrap_err()
+                        .to_string()
+                        .contains("does not affirmatively permit")
+                );
+            }
+        }
+        for (status, expected) in [
+            ("404 Not Found", "cache miss"),
+            ("429 Too Many Requests", "rate limit"),
+        ] {
+            let (base, worker) =
+                fixture_server(vec![("/mods/394468/files/1234567", status, "{}".into())]).await;
+            let error = super::resolve_mcim(&client, &base, vec![manifest_file()], &[], false)
+                .await
+                .unwrap_err();
+            worker.await.unwrap();
+            assert!(error.to_string().contains(expected));
+        }
     }
 
     #[test]
-    fn reports_partial_filter_failures() {
-        assert!(partial_filter_warning(true, 2).is_some());
-        assert!(partial_filter_warning(true, 0).is_none());
-        assert!(partial_filter_warning(false, 2).is_none());
+    fn missing_key_is_actionable_and_api_auth_is_confined_to_official_requests() {
+        let error = super::api_key_header(None).unwrap_err().to_string();
+        assert!(error.contains("CURSEFORGE_API_KEY"));
+        let client = super::build_metadata_client(None).unwrap();
+        let key = super::api_key_header(Some("nonsecret-unit-test-value".into())).unwrap();
+        assert!(key.is_sensitive());
+        let file = manifest_file();
+        let metadata = super::api_file_request(&client, &key, &file, false)
+            .build()
+            .unwrap();
+        let download_url = super::api_file_request(&client, &key, &file, true)
+            .build()
+            .unwrap();
+        assert_eq!(
+            metadata.url().as_str(),
+            "https://api.curseforge.com/v1/mods/394468/files/1234567"
+        );
+        assert_eq!(
+            download_url.url().as_str(),
+            "https://api.curseforge.com/v1/mods/394468/files/1234567/download-url"
+        );
+        assert!(metadata.headers()["x-api-key"].is_sensitive());
+        assert!(download_url.headers()["x-api-key"].is_sensitive());
+        let info = build_mod_info(&file, metadata_fixture()).unwrap();
+        let anonymous = reqwest::Client::new()
+            .get(&info.download_urls[0])
+            .build()
+            .unwrap();
+        assert!(!anonymous.headers().contains_key("x-api-key"));
+    }
+
+    #[test]
+    fn uses_authorized_metadata_file_name_download_url_and_hash() {
+        let info = build_mod_info(&manifest_file(), metadata_fixture()).unwrap();
+        assert_eq!(info.name, "Sodium-Fabric-0.5.0+mc1.20.1");
+        assert_eq!(info.file_name, "Sodium-Fabric-0.5.0+mc1.20.1.jar");
+        assert_eq!(info.download_urls, ["https://example.invalid/mod.jar"]);
+        assert_eq!(info.hash_algo, "sha1");
+        assert_eq!(info.hash, "a".repeat(40));
+        assert!(crate::parsers::filter::is_client_only_name(
+            &info.file_name,
+            &["sodium".to_string()]
+        ));
+    }
+
+    #[test]
+    fn rejects_unavailable_file_or_missing_authorized_download_url() {
+        let file = manifest_file();
+        let mut unavailable = metadata_fixture();
+        unavailable.is_available = false;
+        assert!(build_mod_info(&file, unavailable).is_err());
+        let mut missing_url = metadata_fixture();
+        missing_url.download_url = None;
+        assert!(build_mod_info(&file, missing_url).is_err());
+        let mut bad_identity = metadata_fixture();
+        bad_identity.mod_id = 0;
+        assert!(build_mod_info(&file, bad_identity).is_err());
+        let mut insecure_url = metadata_fixture();
+        insecure_url.download_url = Some("http://example.invalid/mod.jar".into());
+        assert!(build_mod_info(&file, insecure_url).is_err());
     }
 }

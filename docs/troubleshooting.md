@@ -121,21 +121,24 @@ mcpacker pack.zip --filter-client
 Symptom:
 
 - you see a warning like:
-  `Failed to resolve metadata for X CurseForge files; client-only filtering may be incomplete.`
+  `Client-only filter list is empty; CurseForge filtering may be incomplete.`
 
 What it means:
 
-- McPacker could not resolve real file names for some CurseForge entries
-- the pack still continues
-- unresolved entries are kept instead of aborting the whole run
+- The client-only keyword list is unavailable; heuristic filtering cannot reliably remove client-only files.
+- Missing official CurseForge metadata is a separate error rather than silently keeping unresolved entries.
 
 What to do:
 
-- rerun later in case the CurseForge endpoint was transiently failing
+- refresh the client-only keyword list with `--update-list`
 - use a working proxy if direct access is unstable
 - review the generated `mods/` directory manually before deploying the server
 
 ## Download Failures
+
+### CurseForge API access or download permission fails
+
+The MCIM adapter requires integration registration before live requests are enabled. Until then, use `--curseforge-source official` with an authorized `CURSEFORGE_API_KEY` environment variable. For the official source, obtain a key through the official developer console; do not add the key to the modpack or commit it to version control. The official CurseForge HTTPS CDN also requires authentication since July 16, 2026. McPacker supplies the key as a header and does not forward it to unrelated hosts. HTTP 401/403 from the API or CDN, or the lack of a permitted download URL, is an access or file-distribution issue. Use an authorized distribution channel rather than guessing download URLs or switching sources to bypass refusals.
 
 ### One or more mods fail to download
 
@@ -167,7 +170,7 @@ mcpacker pack.mrpack --proxy http://proxy.example.com:8080
 
 Current behavior:
 
-- if the resolved artifact name ends with `.zip`, McPacker treats it as a resource pack and skips it
+- for CurseForge only, if the resolved artifact name ends with `.zip`, McPacker treats it as a resource pack and skips it. Modrinth downloads use their declared paths.
 
 If a required server-side dependency is packaged unusually, inspect the output and upstream pack metadata.
 
@@ -208,6 +211,7 @@ What to do:
 
 - confirm the hash source
 - retry once
+- use `--minecraft-source official` to disable mirrors; the installer will use the official source if verification is disabled or a trusted checksum is unavailable
 - use `--skip-installer-verify` only if you intentionally want to bypass installer verification
 
 ## Loader Installation Failures
@@ -239,7 +243,7 @@ java -version
 mcpacker pack.zip --java-path /path/to/java
 ```
 
-### Fabric or Quilt server jar download fails
+### Fabric server launcher download or Quilt installation fails
 
 Symptom:
 
@@ -250,6 +254,11 @@ What to do:
 - check network and proxy settings
 - retry the command
 - confirm the pack declares a valid loader version
+- for Quilt, inspect `installer.log`; a successful installation must provide the server JAR, launcher JAR, and the requested loader’s libraries.
+
+### Output directory is locked
+
+Check that another McPacker conversion is not using the same output directory. A process stopped abruptly can leave a `.mcpacker.lock` file. Remove it only after verifying that no conversion is running in that directory.
 
 ## Startup Problems
 
@@ -266,7 +275,7 @@ Notes:
 
 - `--accept-eula` writes `eula=true`
 - without it, McPacker writes `eula=false`
-- Forge and NeoForge may reuse existing `run.sh` or `run.bat` scripts from the installer output
+- Modern Forge and NeoForge startup scripts use the corresponding installer-generated JVM argument files
 
 ### Wrong Java executable is used
 

@@ -15,6 +15,8 @@ pub enum SideType {
 pub struct ModInfo {
     pub name: String,
     pub file_name: String,
+    pub relative_path: Option<std::path::PathBuf>,
+    pub download_origin: crate::sources::DownloadOrigin,
     pub download_urls: Vec<String>,
     pub hash: String,
     pub hash_algo: String,
@@ -35,6 +37,7 @@ pub struct ServerContext {
     pub minecraft_version: String,
     pub loader_type: LoaderType,
     pub loader_version: String,
+    pub override_dirs: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default)]
