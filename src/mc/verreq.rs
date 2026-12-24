@@ -35,7 +35,7 @@ pub enum Dialect {
     Fabric,
     /// Maven version ranges (`[1.0,2.0)`, `(,1.0]`).
     Maven,
-    /// A prefix match over a version number (`0.8`, `v2.1`), which is all `mcv.toml` declares.
+    /// A numeric version prefix or exact declared version spelling.
     Prefix,
 }
 
@@ -345,31 +345,37 @@ fn maven_set_satisfied(set: &MavenSet, parsed: &Version) -> Truth {
 // Prefix ranges (mcv.toml declarations and registry hints)
 // ------------------------------------------------------------------------------------------
 
-/// The tolerant prefix match `mcv lock` has always used for `[dependencies]` values.
-///
-/// Mod version numbers are arbitrary strings (`mc1.21.1-0.8.13-fabric`), so this splits on the
-/// usual separators and matches segment by segment instead of pretending they are semver.
+/// Keep numeric version prefixes (including numeric components embedded in
+/// arbitrary Modrinth version strings). An explicit `=` pin or a literal
+/// nonnumeric version spelling is exact: never reinterpret its suffix as a
+/// permissive prefix or match a newer unrelated release.
 fn prefix_satisfies(range: &str, version: &str) -> Truth {
     let range = range.trim();
     if range == "*" || range.is_empty() {
         return Truth::Satisfied;
     }
+    if let Some(exact) = range.strip_prefix("==").or_else(|| range.strip_prefix('=')) {
+        return Truth::from_bool(!exact.is_empty() && version == exact);
+    }
     let clean = strip_v(range);
-    if version.starts_with(range) || version.starts_with(clean) {
-        return Truth::Satisfied;
+    let numeric = clean
+        .split('.')
+        .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()));
+    if !numeric {
+        return Truth::from_bool(version == range);
     }
-    let clean_vn = strip_v(version);
-    if clean_vn.starts_with(range) || clean_vn.starts_with(clean) {
-        return Truth::Satisfied;
-    }
-    for token in version.split(['-', '+', '_']) {
-        let token = token.trim();
-        let clean_token = strip_mc(strip_v(token));
-        if clean_token.starts_with(clean) || clean_token.starts_with(range) {
-            return Truth::Satisfied;
-        }
-    }
-    Truth::Violated
+
+    let matches_component = |candidate: &str| {
+        strip_mc(strip_v(candidate))
+            .strip_prefix(clean)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with(['.', '-', '+', '_']))
+    };
+    Truth::from_bool(
+        matches_component(version)
+            || version
+                .split(['-', '+', '_'])
+                .any(|token| matches_component(token.trim())),
+    )
 }
 
 fn strip_v(text: &str) -> &str {
@@ -463,5 +469,33 @@ mod tests {
             satisfies(P, "0.9", "mc1.21.1-0.8.13-fabric"),
             Truth::Violated
         );
+    }
+    #[test]
+    fn exact_literal_and_explicit_pins_never_match_newer_or_different_suffix() {
+        use Dialect::Prefix as P;
+        assert_eq!(
+            satisfies(P, "7.0.2-hotfix-fabric", "7.0.2-hotfix-fabric"),
+            Truth::Satisfied
+        );
+        for different in [
+            "7.0.3",
+            "7.0.2-hotfix-fabric-extra",
+            "7.0.2",
+            "7.0.2-hotfix-forge",
+        ] {
+            assert_eq!(
+                satisfies(P, "7.0.2-hotfix-fabric", different),
+                Truth::Violated
+            );
+        }
+        assert_eq!(satisfies(P, "=7.0.2", "7.0.2"), Truth::Satisfied);
+        assert_eq!(satisfies(P, "==7.0.2", "7.0.2"), Truth::Satisfied);
+        assert_eq!(satisfies(P, "=7.0.2", "7.0.2+fabric"), Truth::Violated);
+        assert_eq!(
+            satisfies(P, "7.0.2", "7.0.2-hotfix-fabric"),
+            Truth::Satisfied
+        );
+        assert_eq!(satisfies(P, "7.0.2", "7.0.20"), Truth::Violated);
+        assert_eq!(satisfies(P, "7.0", "7.0.3"), Truth::Satisfied);
     }
 }

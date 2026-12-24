@@ -19,6 +19,8 @@ pub fn sanitize_filename(name: &str) -> String {
     }
 }
 
+pub(crate) const UPGRADE_TRANSACTION_PREFIX: &str = ".mcv-upgrade-";
+
 pub fn validate_relative_path(name: &str) -> Result<PathBuf> {
     let mut path = PathBuf::new();
     for part in name.split('/') {
@@ -46,15 +48,18 @@ pub fn validate_relative_path(name: &str) -> Result<PathBuf> {
         path.push(part);
     }
     if name.split('/').next().is_some_and(|part| {
-        [
-            ".mcpacker.lock",
-            ".mcvx.lock",
-            ".mcvx-launch.toml",
-            "mcv.toml",
-            "mcv.lock",
-        ]
-        .iter()
-        .any(|name| part.eq_ignore_ascii_case(name))
+        part.to_ascii_lowercase()
+            .starts_with(UPGRADE_TRANSACTION_PREFIX)
+            || [
+                ".mcpacker.lock",
+                ".mcvx.lock",
+                ".mcvx-launch.toml",
+                ".mcv-pack-state.toml",
+                "mcv.toml",
+                "mcv.lock",
+            ]
+            .iter()
+            .any(|name| part.eq_ignore_ascii_case(name))
     }) {
         bail!("Reserved modpack path: {}", name);
     }
@@ -236,6 +241,8 @@ mod tests {
             "a\\b",
             "a/NUL.txt",
             ".mcpacker.lock",
+            ".mcv-upgrade-a1/recovery.toml",
+            ".MCV-UPGRADE-a1/backups/0",
             "a/trailing.",
         ] {
             assert!(validate_relative_path(invalid).is_err(), "{invalid}");

@@ -90,8 +90,7 @@ pub enum Environment {
 pub enum Requirement {
     /// No constraint beyond "a version that fits the target".
     Any,
-    /// A prefix match over the dependency's own version number (`0.8`, `v2.1`), as `mcv.toml`
-    /// declares it.
+    /// A numeric prefix or exact literal version declared in `mcv.toml`.
     Range(String),
     /// A module's own predicate, read from the bytes: fabric-loader's grammar or Maven's.
     Module { range: String, dialect: Dialect },
@@ -408,6 +407,16 @@ fn attempt(
     bans: &Bans,
 ) -> Result<Resolution> {
     let mut solver = Solver::new(target, current, index, bans);
+    // Multiple declarations can name a project by slug or registry id. Apply
+    // their intersection before selection, not just whichever alias came first.
+    for dep in declared {
+        let canonical = solver.canonical(&dep.project);
+        solver
+            .root_requirements
+            .entry(canonical)
+            .or_default()
+            .push(dep.requirement.clone());
+    }
 
     for dep in declared {
         match solver.take(&dep.project, Some(&dep.requirement), &[], true) {
@@ -678,6 +687,7 @@ struct Solver<'a> {
     /// Path from a declared root to a project, excluding the project itself.
     chains: HashMap<String, Vec<String>>,
     declared: HashSet<String>,
+    root_requirements: HashMap<String, Vec<Requirement>>,
     dropped: Vec<String>,
     diagnostics: Vec<Diagnostic>,
 }
@@ -698,6 +708,7 @@ impl<'a> Solver<'a> {
             handled: HashSet::new(),
             chains: HashMap::new(),
             declared: HashSet::new(),
+            root_requirements: HashMap::new(),
             dropped: Vec::new(),
             diagnostics: Vec::new(),
         }
@@ -819,6 +830,43 @@ impl<'a> Solver<'a> {
             );
             return Taken::Failed;
         }
+
+        // A root declaration constrains *every* candidate before release
+        // preference, upgrade ranking or old-lock reuse. Previously only the
+        // kept-lock branch checked the requirement, letting --upgrade choose
+        // the newest incompatible release and write a stale lock.
+        let fits = if let Some(requirements) =
+            self.root_requirements.get(&canonical).filter(|_| root)
+        {
+            let matching = fits
+                .into_iter()
+                .filter(|candidate| {
+                    requirements
+                        .iter()
+                        .all(|r| requirement_ok(candidate, Some(r)))
+                })
+                .collect::<Vec<_>>();
+            if matching.is_empty() {
+                let required = requirements
+                    .iter()
+                    .map(requirement_text)
+                    .collect::<Vec<_>>()
+                    .join(" AND ");
+                self.diagnose(
+                    DiagnosticKind::VersionRequirementViolated,
+                    Severity::Blocker,
+                    canonical.clone(),
+                    chain,
+                    format!("{canonical} has no version satisfying declared requirement {required} for Minecraft {} with loader {}",
+                        self.target.minecraft,self.target.loader),
+                    Some("pin an existing compatible version, or relax the declaration".into()),
+                );
+                return Taken::Failed;
+            }
+            matching
+        } else {
+            fits
+        };
 
         let releases: Vec<&Candidate> = fits
             .iter()
@@ -2265,5 +2313,97 @@ mod tests {
             "the message must name the conflicting mod: {}",
             diag.message
         );
+    }
+    #[test]
+    fn explicit_ferritecore_hotfix_pin_overrides_latest_even_when_upgrading() {
+        let project = "ferrite-core";
+        let hotfix = "7.0.2-hotfix-fabric";
+        let index = Index::default().with(
+            project,
+            vec![
+                release(project, "7.0.3", "2026-02-01"),
+                release(project, hotfix, "2026-01-01"),
+                release(project, "7.0.2-hotfix-fabric-extra", "2026-03-01"),
+                candidate(
+                    project,
+                    hotfix,
+                    Channel::Release,
+                    OTHER_MC,
+                    Environment::ClientAndServer,
+                    "2026-05-01",
+                ),
+            ],
+        );
+        let mut target = target();
+        target.upgrade = Upgrade::All;
+        let old = lock_with(&[(project, "ferrite-core-7.0.3")]);
+        let before = old.mods[0].version_id.clone();
+        let wanted = Declared {
+            project: project.into(),
+            requirement: Requirement::Range(hotfix.into()),
+        };
+        let res = resolve(&target, &[wanted], &old, &index).unwrap();
+        assert!(res.is_complete());
+        assert_eq!(selected(&res, project).unwrap().version_number, hotfix);
+        assert_eq!(old.mods[0].version_id, before);
+        let res = resolve(
+            &target,
+            &[Declared {
+                project: project.into(),
+                requirement: Requirement::Range("7.0.0-unavailable".into()),
+            }],
+            &old,
+            &index,
+        )
+        .unwrap();
+        assert!(!res.is_complete());
+        assert!(selected(&res, project).is_none());
+        assert_eq!(
+            find(&res, DiagnosticKind::VersionRequirementViolated).severity,
+            Severity::Blocker
+        );
+        assert_eq!(old.mods[0].version_id, before);
+    }
+
+    #[test]
+    fn root_alias_constraints_are_intersected_and_prerelease_policy_uses_only_matching_candidates()
+    {
+        let project = "ferrite-core";
+        let index = Index::default().with(
+            project,
+            vec![
+                release(project, "7.0.3", "2026-02-01"),
+                candidate(
+                    project,
+                    "7.0.2-hotfix-fabric",
+                    Channel::Beta,
+                    MC,
+                    Environment::ClientAndServer,
+                    "2026-01-01",
+                ),
+            ],
+        );
+        let target = target();
+        let declaration = |project: String, range: &str| Declared {
+            project,
+            requirement: Requirement::Range(range.into()),
+        };
+        let declarations = [
+            declaration(project.into(), "7.0"),
+            declaration(project_id(project), "7.0.2-hotfix-fabric"),
+        ];
+        let res = resolve(&target, &declarations, &lock_with(&[]), &index).unwrap();
+        assert!(res.is_complete());
+        assert_eq!(
+            selected(&res, project).unwrap().version_number,
+            "7.0.2-hotfix-fabric"
+        );
+        let conflict = [
+            declaration(project.into(), "=7.0.3"),
+            declaration(project_id(project), "7.0.2-hotfix-fabric"),
+        ];
+        let res = resolve(&target, &conflict, &lock_with(&[]), &index).unwrap();
+        assert!(!res.is_complete());
+        assert!(selected(&res, project).is_none());
     }
 }

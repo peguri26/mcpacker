@@ -26,7 +26,7 @@ Both frontends validate the output and lock it against concurrent installations,
 
 ## Runtime and loader support
 
-Client launch uses Minecraft's version inheritance and the client installer modules. Dedicated servers use the full loader installer, including its verified upstream checksum where available. Vanilla manifests are shared, but the server does not download client libraries or assets.
+Client runtime preparation uses Minecraft's version inheritance and the Fabric, Forge, Quilt and NeoForge installer modules. Loader profiles remain separate from the concrete Minecraft version recorded in the lock. Client launch validates account provenance before preparing the executable; live authentication remains disabled pending the application's approval. Dedicated servers use the full loader installer, including its verified upstream checksum where available. Vanilla manifests are shared, but the server does not download client libraries or assets.
 
 The server's `.mcvx-launch.toml` records an installed JAR or exact platform-specific loader argument files. Both `mcvx run` and start scripts use that description, so the presence of a vanilla `server.jar` cannot override an installed Forge, NeoForge or Quilt launcher.
 
@@ -36,6 +36,6 @@ The server's `.mcvx-launch.toml` records an installed JAR or exact platform-spec
 - `net::artifact` checks URLs and each redirect, streams to staging paths and validates hashes before publication.
 - Credentialed CurseForge transfers require the exact registry file identity and an authorized source. Generic downloads do not attach the CurseForge key.
 - MCIM access is disabled until required registration is complete. The code explicitly distinguishes this state from an operational source.
-- The loader mirror policy only rewrites exact Forge/NeoForge installer paths backed by a trusted checksum. The official path remains the fallback for eligible artifacts.
+- Mirror selection covers exact Forge/NeoForge installers and selected redistributable Maven artifacts only when their checksum comes from a trusted upstream source. The official URL remains the fallback; Minecraft game binaries, assets and unsigned metadata stay on official sources.
 
 No account/API credentials are written to an instance lock, and game and installer subprocesses do not inherit `CURSEFORGE_API_KEY`.

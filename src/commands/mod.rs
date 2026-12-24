@@ -10,9 +10,27 @@ use crate::cli::{CacheCommand, Cli, Command, ConfigCommand, JavaCommand, ListCom
 pub async fn run(cli: Cli) -> Result<()> {
     match cli.command {
         // Instance lifecycle
-        Command::Init { name, mc, loader } => instance::init::run(name, mc, loader).await,
-        Command::Install { version, r#type } => {
-            instance::install::run(version, r#type.as_deref()).await
+        Command::Init {
+            name,
+            mc,
+            loader,
+            loader_version,
+        } => instance::init::run(name, mc, loader, loader_version).await,
+        Command::Install {
+            version,
+            r#type,
+            loader,
+            loader_version,
+            assets,
+        } => {
+            instance::install::run(
+                version,
+                r#type.as_deref(),
+                loader.as_deref(),
+                loader_version.as_deref(),
+                assets,
+            )
+            .await
         }
         Command::Run {
             offline,
@@ -84,9 +102,11 @@ pub async fn run(cli: Cli) -> Result<()> {
             .await
         }
         Command::Sync { dry_run, locked } => mods::sync::run(dry_run, locked).await,
-        Command::Update { check, target } => {
-            mods::update::run(check, target.as_deref(), cli.json).await
-        }
+        Command::Update {
+            check,
+            target,
+            from,
+        } => mods::update::run(check, target.as_deref(), from.as_deref(), cli.json).await,
         Command::Search {
             query,
             limit,

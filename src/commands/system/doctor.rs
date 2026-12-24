@@ -185,31 +185,42 @@ pub async fn run(json: bool) -> Result<()> {
         }
     }
 
-    // 2. Account tokens
-    let auth = crate::auth::load_auth();
-    if auth.accounts.is_empty() {
-        report(
-            "warn",
-            "no accounts logged in (run 'mcv login' or use --offline)".to_string(),
+    // 2. Application authorization and stored credentials. Local records are
+    // not entitlement proof, regardless of application ID or timestamp.
+    match cfg.effective_microsoft_client_id() {
+        Ok(Some(_)) => report(
+            "info",
+            "Microsoft application ID configured; online and offline Minecraft launch remain unavailable until approved Minecraft Services access is implemented".to_owned(),
             None,
-        );
-    } else {
-        for (name, acc) in &auth.accounts {
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::SystemTime::UNIX_EPOCH)
-                .map(|d| d.as_secs() as i64)
-                .unwrap_or(0);
-            let expired = acc.expires_at > 0 && acc.expires_at <= now;
-            if expired {
-                report(
-                    "warn",
-                    format!("account '{name}' token is expired (will auto-refresh on launch)"),
-                    None,
-                );
-            } else {
-                report("ok", format!("account '{name}' token is valid"), None);
-            }
+        ),
+        Ok(None) => report(
+            "warn",
+            "no Microsoft application configured; online and offline Minecraft launch are unavailable".to_owned(),
+            None,
+        ),
+        Err(error) => report(
+            "error",
+            error.to_string(),
+            Some("invalid Microsoft application ID".to_owned()),
+        ),
+    };
+    match crate::auth::load_auth() {
+        Err(error) => report(
+            "error",
+            error.to_string(),
+            Some("account data is unreadable".to_owned()),
+        ),
+        Ok(auth) if auth.accounts.is_empty() => {
+            report("warn", "no local account records saved".to_owned(), None)
         }
+        Ok(auth) => report(
+            "warn",
+            format!(
+                "{} local account record(s) saved; local records cannot verify Minecraft ownership or authorize launch in this build",
+                auth.accounts.len()
+            ),
+            None,
+        ),
     }
 
     // 3. Global configuration

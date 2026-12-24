@@ -37,9 +37,13 @@ fn mask(secret: &str) -> String {
 
 pub async fn list(json: bool) -> Result<()> {
     let cfg = Config::load()?;
+    // A public application ID is not secret, but a malformed manually edited
+    // config might contain something else. Validate before printing.
+    let microsoft_client_id = cfg.get_str("microsoft-client-id")?;
     if json {
         let v = serde_json::json!({
             "curseforge_key": mask(&cfg.curseforge_key),
+            "microsoft_client_id": microsoft_client_id,
             "curseforge_source": cfg.curseforge_source,
             "mirror": cfg.mirror,
             "proxy": cfg.proxy,
@@ -48,6 +52,7 @@ pub async fn list(json: bool) -> Result<()> {
         println!("{}", serde_json::to_string_pretty(&v)?);
     } else {
         println!("curseforge-key = {}", mask(&cfg.curseforge_key));
+        println!("microsoft-client-id = {microsoft_client_id}");
         println!("curseforge-source = {}", cfg.curseforge_source);
         println!("mirror = {}", cfg.mirror);
         println!("proxy = {}", cfg.proxy.join(","));

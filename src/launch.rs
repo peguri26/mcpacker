@@ -42,30 +42,41 @@ pub struct Merged {
 pub fn load_chain(root_id: &str) -> Result<Vec<VersionJson>> {
     let mut chain = Vec::new();
     let mut id = root_id.to_string();
+    let mut seen = std::collections::HashSet::new();
     for _ in 0..16 {
+        if id.contains(['/', '\\']) || !seen.insert(id.clone()) {
+            bail!("invalid or cyclic Minecraft version inheritance");
+        }
+        crate::server_pack::utils::validate_relative_path(&id)?;
         let path = cache::version_json_path(&id);
         let text = std::fs::read_to_string(&path)
             .with_context(|| format!("version '{id}' is not installed (run 'mcv install {id}')"))?;
         let vj: VersionJson = serde_json::from_str(&text)?;
+        if vj.id != id {
+            bail!("installed profile identity does not match '{id}'");
+        }
         let next = vj.inherits_from.clone();
         chain.push(vj);
         match next {
             Some(n) => id = n,
-            None => break,
+            None => return Ok(chain),
         }
     }
-    Ok(chain)
+    bail!("Minecraft version inheritance is too deep")
 }
 
 /// 合并版本链：子层字段覆盖父层；libraries 去重（子层优先）；arguments 按链序拼接
 pub fn merge(chain: &[VersionJson]) -> Result<Merged> {
+    let root = chain
+        .first()
+        .context("version inheritance chain is empty")?;
     let mut merged = Merged {
-        version_id: chain[0].id.clone(),
+        version_id: root.id.clone(),
         client_jar_id: chain
             .last()
             .map(|v| v.id.clone())
-            .unwrap_or_else(|| chain[0].id.clone()),
-        kind: chain[0].kind.clone(),
+            .unwrap_or_else(|| root.id.clone()),
+        kind: root.kind.clone(),
         main_class: None,
         game_args: Vec::new(),
         jvm_args: Vec::new(),
@@ -90,36 +101,40 @@ pub fn merge(chain: &[VersionJson]) -> Result<Merged> {
         if merged.asset_index.is_none() {
             merged.asset_index = vj.asset_index.clone();
         }
-        for a in &vj.arguments.game {
-            merged.game_args.extend(filter_arg(a));
+        for l in &vj.libraries {
+            // Only an applicable child library can override its parent. Preserve
+            // separate classifiers/native variants but not two versions of the
+            // same Maven artifact on the same classpath.
+            if l.rules.as_ref().is_some_and(|rules| !rules_match(rules)) {
+                continue;
+            }
+            if seen.insert(library_key(l)) {
+                merged.libraries.push(l.clone());
+            }
         }
-        // Legacy versions (1.5.2 through 1.12.2) declare the same information as a single
-        // template string; without it those versions launch with no arguments at all.
-        if vj.arguments.game.is_empty()
+    }
+
+    // Modern child arguments extend the parent's array. Legacy Forge profiles
+    // instead contain a complete minecraftArguments template, which replaces
+    // the parent template rather than repeating --username, --version, etc.
+    let legacy = chain
+        .iter()
+        .position(|v| v.arguments.game.is_empty() && v.minecraft_arguments.is_some());
+    for (index, vj) in chain.iter().enumerate().rev() {
+        if Some(index) == legacy
             && let Some(template) = &vj.minecraft_arguments
         {
             merged
                 .game_args
                 .extend(template.split_whitespace().map(String::from));
         }
-        for a in &vj.arguments.jvm {
-            merged.jvm_args.extend(filter_arg(a));
+        for arg in &vj.arguments.game {
+            merged.game_args.extend(filter_arg(arg));
         }
-        for l in &vj.libraries {
-            // Dedup on coordinate *and* kind: 1.13-1.18.2 ship the same LWJGL coordinate twice,
-            // the second copy carrying `natives`/`classifiers`. Deduping on the name alone kept
-            // the plain copy and silently dropped every native library.
-            let key = (l.name.clone(), carries_natives(l));
-            if seen.insert(key) {
-                merged.libraries.push(l.clone());
-            }
+        for arg in &vj.arguments.jvm {
+            merged.jvm_args.extend(filter_arg(arg));
         }
     }
-
-    // rules 平台过滤
-    merged
-        .libraries
-        .retain(|l| l.rules.as_ref().is_none_or(|rules| rules_match(rules)));
 
     // natives 收集：老格式（natives 字段 + classifiers）与新格式（坐标带 :natives- 段）
     let libs = merged.libraries.clone();
@@ -136,6 +151,23 @@ pub fn merge(chain: &[VersionJson]) -> Result<Merged> {
         }
     }
     Ok(merged)
+}
+
+/// Maven artifact identity without its version. Keep ordinary and native
+/// entries distinct even when a legacy manifest repeats their coordinates.
+fn library_key(library: &Library) -> (String, String, Option<String>, String, bool) {
+    let (coordinate, extension) = library
+        .name
+        .rsplit_once('@')
+        .unwrap_or((&library.name, "jar"));
+    let (group, artifact, _, classifier) = crate::mc::manifest::parse_coord(coordinate);
+    (
+        group,
+        artifact,
+        classifier,
+        extension.to_owned(),
+        carries_natives(library),
+    )
 }
 
 /// Does this library entry carry native binaries (either style)?
@@ -248,10 +280,16 @@ fn extract_jar(jar: &Path, dest: &Path, exclude: Option<&[String]>) -> Result<()
         {
             continue;
         }
-        let out = dest.join(&name);
-        if let Some(p) = out.parent() {
-            std::fs::create_dir_all(p)?;
+        let relative = entry
+            .enclosed_name()
+            .context("unsafe path in native archive")?;
+        if entry
+            .unix_mode()
+            .is_some_and(|mode| mode & 0o170000 == 0o120000)
+        {
+            bail!("symbolic link in native archive");
         }
+        let out = crate::server_pack::utils::safe_destination(dest, &relative)?;
         let mut f = std::fs::File::create(&out)?;
         std::io::copy(&mut entry, &mut f)?;
     }
@@ -430,7 +468,12 @@ pub async fn launch(
         cmd.arg(expand(a, &vars));
     }
     cmd.arg(format!("-Djava.library.path={}", natives.display()));
-    cmd.arg("-cp").arg(expand("${classpath}", &vars));
+    if !merged.jvm_args.iter().any(|arg| {
+        matches!(arg.as_str(), "-cp" | "-classpath" | "--class-path")
+            || arg.starts_with("--class-path=")
+    }) {
+        cmd.arg("-cp").arg(expand("${classpath}", &vars));
+    }
     cmd.arg(main_class);
     for a in &merged.game_args {
         cmd.arg(expand(a, &vars));
@@ -553,6 +596,98 @@ mod tests {
             1,
             "the platform natives entry must reach native_jars"
         );
+    }
+
+    #[test]
+    fn modern_child_overrides_library_versions_and_extends_parent_arguments() {
+        let child = vj(serde_json::json!({
+            "id": "1.20.1-forge-47.3.0",
+            "inheritsFrom": "1.20.1",
+            "mainClass": "cpw.mods.bootstraplauncher.BootstrapLauncher",
+            "arguments": {"game": ["--launchTarget", "forgeclient"], "jvm": ["-Dchild=true"]},
+            "libraries": [
+                {"name": "org.ow2.asm:asm:9.7"},
+                {"name": "test:other:2.0:classifier"}
+            ]
+        }));
+        let parent = vj(serde_json::json!({
+            "id": "1.20.1",
+            "mainClass": "net.minecraft.client.main.Main",
+            "arguments": {"game": ["--username", "${auth_player_name}"], "jvm": ["-Dparent=true"]},
+            "libraries": [
+                {"name": "org.ow2.asm:asm:9.4"},
+                {"name": "test:other:1.0"},
+                {"name": "test:other:1.0:classifier"}
+            ]
+        }));
+        let merged = merge(&[child, parent]).unwrap();
+        assert_eq!(merged.client_jar_id, "1.20.1");
+        assert_eq!(
+            merged.main_class.as_deref(),
+            Some("cpw.mods.bootstraplauncher.BootstrapLauncher")
+        );
+        assert_eq!(
+            merged.game_args,
+            [
+                "--username",
+                "${auth_player_name}",
+                "--launchTarget",
+                "forgeclient"
+            ]
+        );
+        assert_eq!(merged.jvm_args, ["-Dparent=true", "-Dchild=true"]);
+        let names = merged
+            .libraries
+            .iter()
+            .map(|l| l.name.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            names,
+            [
+                "org.ow2.asm:asm:9.7",
+                "test:other:2.0:classifier",
+                "test:other:1.0"
+            ]
+        );
+    }
+
+    #[test]
+    fn legacy_forge_child_template_replaces_parent_template() {
+        let child = vj(serde_json::json!({
+            "id": "1.12.2-forge-14.23.5.2860",
+            "inheritsFrom": "1.12.2",
+            "minecraftArguments": "--username ${auth_player_name} --version ${version_name} --tweakClass net.minecraftforge.fml.common.launcher.FMLTweaker"
+        }));
+        let parent = vj(serde_json::json!({
+            "id": "1.12.2",
+            "minecraftArguments": "--username ${auth_player_name} --version ${version_name}"
+        }));
+        let merged = merge(&[child, parent]).unwrap();
+        assert_eq!(
+            merged.game_args,
+            [
+                "--username",
+                "${auth_player_name}",
+                "--version",
+                "${version_name}",
+                "--tweakClass",
+                "net.minecraftforge.fml.common.launcher.FMLTweaker"
+            ]
+        );
+        assert!(merge(&[]).is_err());
+    }
+
+    #[test]
+    fn native_archive_cannot_escape_its_extraction_root() {
+        let temp = tempfile::tempdir().unwrap();
+        let dest = temp.path().join("natives");
+        std::fs::create_dir(&dest).unwrap();
+        let outside = temp.path().join("outside");
+        std::fs::write(&outside, b"sentinel").unwrap();
+        let zip = temp.path().join("natives.jar");
+        crate::server_pack::utils::write_fixture_archive(&zip, &[("../outside", b"bad")]);
+        assert!(extract_jar(&zip, &dest, None).is_err());
+        assert_eq!(std::fs::read(&outside).unwrap(), b"sentinel");
     }
 
     #[test]
