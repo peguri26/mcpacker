@@ -11,7 +11,7 @@ use crate::mc::source::{Route, SourceId};
 use crate::server_pack::sources::{self, CurseForgeProvider, CurseForgeSource, DownloadOrigin};
 
 use super::artifact::{self, DownloadAccess, HashAlgorithm};
-use super::provider::{DownloadProvider, provider_for};
+use super::provider::{DownloadProvider, mirror_source_name, provider_for};
 
 const MAX_ATTEMPTS: usize = 3;
 
@@ -267,7 +267,7 @@ impl Downloader {
         dest: &Path,
         expected_sha1: Option<&str>,
         access: DownloadAccess<'_>,
-        allow_loader_mirror: bool,
+        allow_mirror: bool,
     ) -> Result<u64> {
         let expected = expected_sha1.map(|sha| (HashAlgorithm::Sha1, sha));
         if let Some(sha) = expected_sha1
@@ -287,7 +287,7 @@ impl Downloader {
             .unwrap_or_else(|| Path::new("."));
         let staging = tempfile::tempdir_in(parent)?;
         let tmp = staging.path().join("download.part");
-        let targets = if allow_loader_mirror {
+        let targets = if allow_mirror {
             self.provider.targets(url, expected_sha1)
         } else {
             vec![url.to_owned()]
@@ -303,8 +303,17 @@ impl Downloader {
                 tokio::time::sleep(Duration::from_millis(500 * attempt as u64)).await;
             }
             for target in &targets {
-                if target != url {
-                    crate::util::info(format!("loader source: {}", safe_host(target)));
+                let mirrored = target != url;
+                // A failed or corrupt mirror is tried once; subsequent retries go to the
+                // publisher rather than repeatedly consuming unaffiliated mirror capacity.
+                if mirrored && attempt > 0 {
+                    continue;
+                }
+                if mirrored {
+                    let source = mirror_source_name(target).unwrap_or("Configured mirror");
+                    crate::util::info(format!("download source: {source} ({})", safe_host(target)));
+                } else if targets.len() > 1 && attempt == 0 {
+                    crate::util::info(format!("download source: official ({})", safe_host(target)));
                 }
                 let result = async {
                     let response = artifact::fetch_download(&self.client, target, access).await?;
@@ -327,6 +336,12 @@ impl Downloader {
                 match result {
                     Ok(bytes) => return Ok(bytes),
                     Err(e) => {
+                        if mirrored {
+                            let source = mirror_source_name(target).unwrap_or("Configured mirror");
+                            crate::util::warn(format!(
+                                "{source} download or checksum verification failed; trying the next source"
+                            ));
+                        }
                         let _ = tokio::fs::remove_file(&tmp).await;
                         if access.origin != DownloadOrigin::Modrinth
                             && e.downcast_ref::<HttpStatus>()
@@ -381,6 +396,60 @@ mod tests {
         let dl = Downloader::new(&Config::default());
         let url = "https://edge.forgecdn.net/files/9027/820/jei.jar";
         assert_eq!(dl.provider.targets(url, Some(&"a".repeat(40))), [url]);
+    }
+
+    #[tokio::test]
+    async fn rejected_mirror_bytes_fall_back_to_verified_official_artifact() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        struct FixtureProvider(String);
+        impl DownloadProvider for FixtureProvider {
+            fn targets(&self, url: &str, _: Option<&str>) -> Vec<String> {
+                vec![self.0.clone(), url.to_owned()]
+            }
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let mirror = format!("{base}/mirror");
+        let official = format!("{base}/official");
+        let server = tokio::spawn(async move {
+            for (path, data) in [("/mirror", b"evil"), ("/official", b"good")] {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut header = Vec::new();
+                while !header.ends_with(b"\r\n\r\n") {
+                    header.push(stream.read_u8().await.unwrap());
+                }
+                let request = String::from_utf8(header).unwrap();
+                assert!(request.starts_with(&format!("GET {path} ")));
+                assert!(!request.to_ascii_lowercase().contains("x-api-key"));
+                stream
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\n")
+                    .await
+                    .unwrap();
+                stream.write_all(data).await.unwrap();
+            }
+        });
+        let dl = Downloader {
+            client: reqwest::Client::builder()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .unwrap(),
+            provider: Arc::new(FixtureProvider(mirror)),
+            ..Downloader::new(&Config::default())
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("library.jar");
+        std::fs::write(&dest, b"old damaged file").unwrap();
+        assert_eq!(
+            dl.download_to(&official, &dest, Some(&crate::util::sha1_hex(b"good")))
+                .await
+                .unwrap(),
+            4
+        );
+        server.await.unwrap();
+        assert_eq!(std::fs::read(dest).unwrap(), b"good");
     }
 
     #[test]
