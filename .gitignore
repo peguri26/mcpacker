@@ -1,6 +1,7 @@
 /target
 
-# Test Data
+# Local development and test data
 modpacks/
-
+.pi/
+__pycache__/
 .DS_Store
