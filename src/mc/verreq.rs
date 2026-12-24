@@ -5,8 +5,7 @@
 //! same way.
 //!
 //! Every answer is three-valued: a grammar or version this does not understand is `Unknown`, never
-//! a violation, because a false "violated" would be worse than an honest "cannot verify"
-//! (ADR 0002).
+//! a violation, because a false "violated" would be worse than an honest "cannot verify".
 
 use serde::{Deserialize, Serialize};
 

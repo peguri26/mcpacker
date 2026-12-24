@@ -249,8 +249,7 @@ pub fn lock_state(inst: &Instance, lock: &Lock, request: &SolveRequest) -> LockS
 /// Declared requirements the lock cannot be checked against.
 ///
 /// A local jar (or a pack index that omitted it) carries no version number, so a declared range
-/// over it is unverifiable. Passing that silently would be the exact failure mode ADR 0002 calls
-/// out: `Unknown` must never read as `Satisfied`.
+/// over it is unverifiable: `Unknown` must never read as `Satisfied`.
 pub fn lock_unverifiable(inst: &Instance, lock: &Lock) -> Option<String> {
     for (slug, requirement) in &inst.dependencies {
         let requirement = requirement.trim();
@@ -383,7 +382,7 @@ pub fn declaration_delta(inst: &Instance, target: &Target) -> Option<Instance> {
 
 /// Client-only mods a server instance will never install.
 ///
-/// Side is a marker in the lock, not a solve constraint (ADR 0002): the lock stays universal and
+/// Side is a marker in the lock, not a solve constraint: the lock stays universal and
 /// the instance filters at sync time. The finding is still a warning, never a blocker.
 fn side_findings(mods: &[LockedMod], side: SideFilter) -> Vec<Diagnostic> {
     if side != SideFilter::ServerOnly {

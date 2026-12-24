@@ -2,8 +2,7 @@
 //!
 //! Pure by construction — no disk, no network. Candidate versions come from a [`CandidateIndex`]
 //! (the registry cache, the jar-facts layer and the user's current lock are all implementations of
-//! it), so the whole module is testable from in-memory fixtures. See
-//! `docs/adr/0002-target-driven-resolution-and-diagnostics.md`.
+//! it), so the whole module is testable from in-memory fixtures.
 //!
 //! [`ModSync`]: crate::mc::modsync::ModSync
 
@@ -109,8 +108,8 @@ pub enum EdgeKind {
 
 /// Where a fact came from. Credibility depends on this: the registry is coarser than the bytes.
 ///
-/// `Jar` and `Curated` arrive with the jar-facts layer and the curated rule set (ADR 0002 phases 3
-/// and 5); the resolver already distinguishes them so messages can say which one is speaking.
+/// The resolver distinguishes registry, jar metadata and curated rule facts so diagnostics
+/// identify the source of a constraint.
 #[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Provenance {

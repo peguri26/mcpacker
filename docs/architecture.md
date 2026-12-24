@@ -16,7 +16,7 @@
 | `src/server_pack/launch.rs` | Installed server launch description and argument generation |
 | `src/auth.rs`, `src/java.rs`, `src/launch.rs` | Account and Java runtime management, client launch |
 
-Detailed resolver and synchronization decisions live in [ADRs](adr/).
+The resolver produces a target-driven dependency plan with attributed findings. Synchronization validates the selected artifact paths and checksums, stages downloads before modifying installed files, and records the resulting lockfile. Removing a dependency prunes unreachable transitive entries without deleting unmanaged local files.
 
 ## Shared pack installation
 
