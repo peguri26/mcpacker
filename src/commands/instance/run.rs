@@ -61,7 +61,13 @@ pub async fn run(
         .map(|c| c.sha1.clone())
         .unwrap_or_default();
     let mut lock = Lock::load_or_new(&dir)?;
-    lock.update_minecraft(&root_id, &client_sha1);
+    record_client_runtime(
+        &mut lock,
+        &vanilla.id,
+        &root_id,
+        &client_sha1,
+        &inst.instance.loader,
+    )?;
     lock.save(&dir)?;
 
     // 3. Account
@@ -119,4 +125,109 @@ pub async fn run(
         bail!("game process exited with code {code}");
     }
     Ok(())
+}
+
+/// The resolver locks a concrete Minecraft version, not a loader's inherited
+/// launch profile. Older clients accidentally stored the profile ID instead;
+/// repair that case only when the resolved profile and vanilla checksum agree.
+fn record_client_runtime(
+    lock: &mut Lock,
+    minecraft: &str,
+    profile: &str,
+    sha1: &str,
+    loader: &str,
+) -> Result<()> {
+    let has_resolution =
+        !lock.mods.is_empty() || lock.solve.is_some() || !lock.superseded.is_empty();
+    if has_resolution {
+        if let Some(solve) = &lock.solve
+            && !solve.loader.is_empty()
+            && solve.loader != loader
+        {
+            bail!("mcv.lock targets a different loader; run 'mcv lock' before launching");
+        }
+        if !lock.minecraft.sha1.is_empty() && !lock.minecraft.sha1.eq_ignore_ascii_case(sha1) {
+            bail!("The Minecraft client checksum no longer agrees with mcv.lock; run 'mcv lock'");
+        }
+        if !lock.minecraft.id.is_empty() && lock.minecraft.id != minecraft {
+            let legacy_profile = lock.minecraft.id == profile
+                && !sha1.is_empty()
+                && lock.minecraft.sha1.eq_ignore_ascii_case(sha1);
+            if !legacy_profile {
+                bail!(
+                    "mcv.lock targets a different Minecraft version; run 'mcv lock' before launching"
+                );
+            }
+        }
+    }
+    lock.update_minecraft(minecraft, sha1);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::lock::SolveLock;
+
+    const SHA1: &str = "0123456789abcdef0123456789abcdef01234567";
+
+    #[test]
+    fn launching_modded_client_preserves_the_locked_minecraft_version() {
+        for (loader, profile) in [
+            ("fabric", "1.21.1-fabric-loader-0.16.14"),
+            ("neoforge", "neoforge-21.1.218"),
+        ] {
+            let mut lock = Lock::new("1.21.1", SHA1);
+            lock.solve = Some(SolveLock {
+                loader: loader.into(),
+                ..Default::default()
+            });
+            record_client_runtime(&mut lock, "1.21.1", profile, SHA1, loader).unwrap();
+            assert_eq!(lock.minecraft.id, "1.21.1");
+            assert_eq!(lock.minecraft.sha1, SHA1);
+            assert_eq!(lock.solve.as_ref().unwrap().loader, loader);
+            let instance = Instance::new("test".into(), "1.21.1".into(), loader.into());
+            assert!(
+                crate::mc::plan::lock_staleness(
+                    &instance,
+                    &lock,
+                    &crate::mc::plan::SolveRequest::default(),
+                )
+                .is_none()
+            );
+
+            // Existing locks written by the old launch code are repairable.
+            lock.minecraft.id = profile.into();
+            record_client_runtime(&mut lock, "1.21.1", profile, SHA1, loader).unwrap();
+            assert_eq!(lock.minecraft.id, "1.21.1");
+        }
+    }
+
+    #[test]
+    fn launching_does_not_relabel_a_resolution_for_another_version_or_loader() {
+        let mut lock = Lock::new("1.20.1", SHA1);
+        lock.solve = Some(SolveLock {
+            loader: "fabric".into(),
+            ..Default::default()
+        });
+        assert!(
+            record_client_runtime(&mut lock, "1.21.1", "fabric-profile", SHA1, "fabric").is_err()
+        );
+        assert_eq!(lock.minecraft.id, "1.20.1");
+        assert!(
+            record_client_runtime(&mut lock, "1.20.1", "quilt-profile", SHA1, "quilt").is_err()
+        );
+        assert_eq!(lock.solve.as_ref().unwrap().loader, "fabric");
+        assert!(
+            record_client_runtime(
+                &mut lock,
+                "1.20.1",
+                "fabric-profile",
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "fabric",
+            )
+            .is_err()
+        );
+        assert_eq!(lock.minecraft.sha1, SHA1);
+    }
 }

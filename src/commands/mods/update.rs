@@ -73,22 +73,17 @@ pub async fn run(check: bool, target: Option<&str>, json: bool) -> Result<()> {
         anyhow::bail!("mcv.lock was left unchanged");
     }
 
-    let bak = dir.join("mcv.lock.bak");
-    if lock.mods.iter().any(|m| m.declared) {
-        std::fs::copy(dir.join("mcv.lock"), &bak).ok();
-        crate::util::info("backed up current lockfile to mcv.lock.bak");
-    }
-
-    crate::commands::mods::lock::write_lock(&dir, &inst, lock, &plan, &target).await?;
-
-    let lock = Lock::load(&dir)?;
-    let sync_plan =
-        crate::mc::modsync::ModSync::plan_sync(&dir, &lock, crate::mc::modsync::SideFilter::All)?;
-    if sync_plan.to_download.is_empty() && sync_plan.to_delete.is_empty() {
-        crate::util::info("mods updated; the files were already in place");
-        return Ok(());
-    }
-    let report = crate::mc::modsync::ModSync::apply(&dl, &dir, &sync_plan).await?;
+    // Do not publish a new lock (or claim success) if any selected file cannot be
+    // repaired. ModSync applies the candidate and saves it after downloads succeed.
+    let prepared =
+        crate::commands::mods::lock::prepare_lock(&dir, &inst, lock.clone(), &plan, &target)
+            .await?;
+    let sync_plan = crate::mc::modsync::ModSync::plan_sync(
+        &dir,
+        &prepared,
+        crate::mc::modsync::SideFilter::All,
+    )?;
+    let report = apply_upgrade(&dl, &dir, &lock, &sync_plan).await?;
     let del_note = if report.deleted > 0 {
         format!(" ({} obsolete files removed)", report.deleted)
     } else {
@@ -103,6 +98,27 @@ pub async fn run(check: bool, target: Option<&str>, json: bool) -> Result<()> {
         report.target_mod_count, report.downloaded
     ));
     Ok(())
+}
+
+async fn apply_upgrade(
+    dl: &Downloader,
+    dir: &std::path::Path,
+    old: &Lock,
+    plan: &crate::mc::modsync::SyncPlan,
+) -> Result<crate::mc::modsync::SyncReport> {
+    plan.ensure_repairable()?;
+    if old.mods.iter().any(|m| m.declared) {
+        use crate::server_pack::utils::checked_destination;
+        use std::path::Path;
+        let original = checked_destination(dir, Path::new("mcv.lock"))?;
+        let backup = checked_destination(dir, Path::new("mcv.lock.bak"))?;
+        let mut staged = tempfile::NamedTempFile::new_in(dir)?;
+        std::io::copy(&mut std::fs::File::open(original)?, staged.as_file_mut())?;
+        staged.as_file().sync_all()?;
+        staged.persist(backup)?;
+        crate::util::info("backed up current lockfile to mcv.lock.bak");
+    }
+    crate::mc::modsync::ModSync::apply(dl, dir, plan).await
 }
 
 /// Modpack update checker
@@ -270,4 +286,46 @@ fn urlencode(s: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::lock::LockedMod;
+    use crate::mc::modsync::{ModSync, SideFilter};
+
+    #[tokio::test]
+    async fn upgrade_with_unrepairable_file_preserves_the_previous_lock() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let old = Lock::new("1.21.1", "");
+        old.save(dir).unwrap();
+        let original = std::fs::read(dir.join("mcv.lock")).unwrap();
+        let mut new = old.clone();
+        new.mods.push(LockedMod {
+            slug: "local".into(),
+            project_id: "".into(),
+            version_id: "".into(),
+            version_number: "".into(),
+            name: "local".into(),
+            filename: "missing.jar".into(),
+            sha1: "".into(),
+            url: "".into(),
+            fallback_urls: Vec::new(),
+            size: 0,
+            path: "mods".into(),
+            declared: false,
+            dependencies: Vec::new(),
+            side: "both".into(),
+            client_env: None,
+            server_env: None,
+        });
+        let plan = ModSync::plan_sync(dir, &new, SideFilter::All).unwrap();
+        assert!(plan.to_download.is_empty() && plan.to_delete.is_empty());
+        assert!(!plan.unrepairable.is_empty());
+        let dl = Downloader::new(&Config::default());
+        assert!(apply_upgrade(&dl, dir, &old, &plan).await.is_err());
+        assert_eq!(std::fs::read(dir.join("mcv.lock")).unwrap(), original);
+        assert!(!dir.join("mcv.lock.bak").exists());
+    }
 }
