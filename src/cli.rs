@@ -23,15 +23,18 @@ pub enum Command {
         #[arg(long)]
         mc: Option<String>,
         /// Mod loader
-        #[arg(long, value_parser = ["none", "fabric", "neoforge"])]
+        #[arg(long, value_parser = ["none", "fabric", "forge", "quilt", "neoforge"])]
         loader: Option<String>,
+        /// Pin an exact loader build
+        #[arg(long, requires = "loader")]
+        loader_version: Option<String>,
     },
     /// Pin the instance's Minecraft version (and loader), like 'uv python pin'
     Pin {
         /// Minecraft version (e.g. 1.21.5, latest-release)
         mc: String,
         /// Mod loader
-        #[arg(long, value_parser = ["none", "fabric", "neoforge"])]
+        #[arg(long, value_parser = ["none", "fabric", "forge", "quilt", "neoforge"])]
         loader: Option<String>,
         /// Resolve and update mcv.lock in the same step (like 'uv add')
         #[arg(long)]
@@ -53,6 +56,15 @@ pub enum Command {
         /// Version type filter
         #[arg(long, value_parser = ["release", "snapshot"])]
         r#type: Option<String>,
+        /// Install a client mod loader without launching the game
+        #[arg(long, value_parser = ["none", "fabric", "forge", "quilt", "neoforge"])]
+        loader: Option<String>,
+        /// Exact mod loader version
+        #[arg(long, requires = "loader")]
+        loader_version: Option<String>,
+        /// Download the complete client asset store for this version
+        #[arg(long)]
+        assets: bool,
     },
     /// Add mod, resource pack, shader pack, or local file
     Add {
@@ -138,15 +150,15 @@ pub enum Command {
         #[arg(long)]
         no_dedupe: bool,
     },
-    /// Launch Minecraft
+    /// Launch Minecraft (disabled pending approved authentication)
     Run {
-        /// Offline mode (custom username and stable offline UUID)
+        /// Offline mode (currently disabled pending verified entitlement)
         #[arg(long)]
         offline: bool,
         /// Use specified account (from 'mcv accounts')
         #[arg(long)]
         account: Option<String>,
-        /// Player username for offline mode
+        /// Account username for offline mode
         #[arg(long)]
         username: Option<String>,
         /// Console log level for the game: off, error, warn, info, debug, trace
@@ -162,6 +174,9 @@ pub enum Command {
         /// Update target
         #[arg(long, value_parser = ["mc", "loader", "mod", "modpack"])]
         target: Option<String>,
+        /// Upgrade an imported modpack from an explicitly selected local archive
+        #[arg(long, value_name = "ARCHIVE", requires = "target")]
+        from: Option<std::path::PathBuf>,
     },
     /// Log in with Microsoft account (device code flow)
     Login,

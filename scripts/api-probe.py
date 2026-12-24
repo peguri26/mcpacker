@@ -2,10 +2,8 @@
 """Live connectivity and correctness probe for the Modrinth and CurseForge APIs.
 
 This is not a unit test: it talks to the real platforms and checks the facts this project
-relies on (see docs/research/mc-package-management-landscape.md and
-docs/adr/0002-target-driven-resolution-and-diagnostics.md). Measurements it prints — how
-sparse dependency metadata is, how many mods forbid third-party distribution, which
-`relationType` values actually appear — are the numbers the resolver design is based on.
+relies on. It checks dependency metadata, third-party distribution permissions, and
+the available dependency relation types. See docs/modpack-support.md for source policy.
 
 Usage:
     scripts/api-probe.py                      # both platforms
@@ -38,7 +36,7 @@ CURSEFORGE_BASE = "https://api.curseforge.com"
 MINECRAFT_GAME_ID = 432
 USER_AGENT = "mcv-api-probe/0.1 (mcv project; offline-capable launcher research)"
 
-# Enumerations documented in docs/research/mc-package-management-landscape.md
+# Modrinth environment and dependency values accepted by this probe.
 MR_ENVIRONMENTS = {
     "client_and_server",
     "client_only",

@@ -3,7 +3,7 @@
 ## Installation fails
 
 - Confirm the archive contains either `modrinth.index.json` or `manifest.json`, not both.
-- Use a new directory for an imported pack. An existing `mcv.toml` or `mcv.lock` indicates a managed instance and will not be overwritten by a new import.
+- Use a new directory for an imported pack. To upgrade an existing managed client, choose the updated archive explicitly with `mcv update --target modpack --from <archive> --check` before applying the upgrade.
 - Memory must use a numeric value and `M` or `G`, such as `768M` or `4G`. Parallel downloads must be positive.
 - For a dedicated server with a new Forge or Quilt runtime, use `mcvx init --loader-version <exact-version>`.
 
@@ -20,9 +20,13 @@ A restricted or missing file, an invalid checksum, or a refused request is not b
 
 ## Downloads or installer verification fail
 
-Use `mcv config set proxy-url <proxy-url>` or the installer-specific `--proxy` option. Retry with a lower `--parallel` count for unstable connections. If a mirror cannot supply the checksum-pinned loader installer, the official source is used. Explicitly select `--minecraft-source official` to avoid mirrors.
+Use `mcv config set proxy-url <proxy-url>` or the installer-specific `--proxy` option. Retry with a lower `--parallel` count for unstable connections. If a mirror cannot supply an eligible checksum-pinned artifact, its official source is tried. Set `mcv config set mirror official` (or `mcvx install --minecraft-source official`) to avoid mirrors.
 
 A checksum mismatch means the downloaded bytes do not match the selected artifact. Resolve that mismatch rather than disabling verification. Forge, NeoForge and Quilt installer failures can be investigated using the generated `installer.log`. An installer process exiting successfully does not by itself prove that the required runtime files are present; the installer checks those before marking the output ready.
+
+## Client authentication
+
+Client authentication and game launch, including offline mode, are disabled until mcv has its own authorized Minecraft application and verified entitlement flow. Local account records do not grant game access. Preparing the client runtime and downloading pack files does not require starting an OAuth session.
 
 ## Server does not start
 
@@ -32,4 +36,8 @@ A checksum mismatch means the downloaded bytes do not match the selected artifac
 - Review client-only mod warnings. Modrinth side classifications use manifest/registry metadata; CurseForge filename filtering is best-effort.
 - The JVM's full log is available in the server's own logs directory. `--log-level debug` increases terminal output.
 
-For client instance checks, run `mcv doctor` and `mcv verify` in the instance directory. A deployment export is a lightweight configuration bundle, not a replacement for backing up worlds or an entire server directory.
+For client instance checks, run `mcv doctor` and `mcv verify` in the instance directory. A deployment export is a lightweight configuration bundle, not a replacement for backing up worlds or an entire server directory. Remote deployment requires an OpenSSH client with SFTP-mode SCP support and an SFTP-capable host. Review the transfer and startup status separately; a live process still needs to reach Minecraft's readiness message.
+
+## Interrupted modpack upgrade
+
+Do not remove the interrupted transaction's `.mcv-upgrade-*` directory or lock before investigating. Preserve its `recovery.toml` and backups; the recovery manifest lists original destination paths and expected checksums. Back up the current instance before recovering the files. Do not retry the upgrade until the instance and lock agree again.

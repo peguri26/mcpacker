@@ -20,14 +20,14 @@ Query commands support `--json` structured output with english keys. Exit codes:
 Create a new instance in the current directory.
 
 ```bash
-mcv init [--name <name>] [--mc <version>] [--loader <none|fabric|neoforge>]
+mcv init [--name <name>] [--mc <version>] [--loader <none|fabric|forge|quilt|neoforge>] [--loader-version <version>]
 ```
 
 Behavior:
 
 - Exits with an error if `mcv.toml` already exists (does not overwrite).
-- Generates `mcv.toml`: `minecraft` defaults to `latest-release`, `loader` defaults to `none`.
-- Does not download any files (downloads are handled on demand by `mcv install` / `mcv sync` / `mcv run`).
+- Generates `mcv.toml`: `minecraft` defaults to `latest-release`, `loader` defaults to `none`. Use `--loader-version` with `--loader` to pin an exact non-vanilla build.
+- Does not download any files. Prepare runtimes with `mcv install` and synchronize locked mods with `mcv sync`.
 
 Examples:
 
@@ -42,25 +42,29 @@ mcv init --name "My Modpack" --mc 1.21.1 --loader fabric
 Download Minecraft game version into global cache (versions + client jar + libraries + assets index).
 
 ```bash
-mcv install <version|pack-path|url> [--type <release|snapshot>]
+mcv install <version> [--type <release|snapshot>] [--loader <none|fabric|forge|quilt|neoforge>] [--loader-version <version>] [--assets]
+mcv install <pack-path|url>
 ```
 
 Version arguments:
 
 - Concrete version: `1.21.1`, `1.20.4`
-- Keywords: `latest-release` (default), `latest-snapshot`
+- Keywords: `latest-release`, `latest-snapshot`
 - Ranges: `26.x` (matches latest matching release)
-- Modpack file or URL: `.mrpack`, CurseForge `.zip`, or HTTP download URL
+- Modpack file or URL: `.mrpack`, CurseForge `.zip`, or an authorized HTTPS archive download URL
 
 Behavior:
 
 - Reads `version_manifest_v2.json` -> downloads version JSON -> parallel downloads client jar and all libraries (verified with SHA-1, skips if already present and valid).
-- Downloads assets index; sound and texture objects are downloaded on demand or completed on first run.
+- Downloads the assets index; use `--assets` to prepare the complete sound and texture store before launch.
+- `--loader` selects a client runtime; `--loader-version` pins its exact compatible loader build. For a modpack import, the manifest is authoritative. Prepare the runtime separately.
+- This command installs files without initiating account authentication or launching the game.
 
 Examples:
 
 ```bash
-mcv install 1.21.1
+mcv install 1.21.1 --assets
+mcv install 1.20.1 --loader quilt --loader-version 0.28.1 --assets
 mcv install ./origins-modpack.mrpack
 ```
 
@@ -202,7 +206,8 @@ mcv lock [--check] [--upgrade] [--upgrade-package <slug>] [--prerelease <if-nece
 Behavior:
 
 - Solves the declared dependencies against the instance target from `mcv.toml` and writes `mcv.lock` with exact versions, SHA-1s, dependency edges and the `[solve]` inputs.
-- **Minimum change**: a version the lock already pinned is kept unless the target or a declared requirement excludes it. Only `--upgrade` / `--upgrade-package` move versions (they are inputs to the resolver, so the report still shows `~ old -> new` against the real lock).
+- **Minimum change**: a version the lock already pinned is kept unless the target or a declared requirement excludes it. Only `--upgrade` / `--upgrade-package` move versions (they are inputs to the resolver, so the report still shows `~ old -> new` against the real lock). Upgrades stay within declared requirements.
+- **Version requirements**: `*` accepts any compatible version; a numeric value such as `7.0` matches the numeric version prefix. To pin a complete version string, use `=7.0.2` or the exact nonnumeric spelling, for example `7.0.2-hotfix-fabric`. If no compatible version satisfies a declared requirement, locking reports a blocker and leaves the existing lock unchanged unless `--force` is given.
 - `--check`: offline. Answers whether `mcv.lock` still matches `mcv.toml`; a newly released mod version does **not** make it stale. Reports one of `current` / `stale` / `unverifiable` (`--json`), exits non-zero unless current, and cannot be combined with `--upgrade*`. The lock records the routes it was solved through (`[solve] routes`), and `--check` warns — without failing — when this install reads through different ones, because a mirror's freshness is not the registry's.
 - `--prerelease`: uv-style policy — `if-necessary` (default: prefer a release, fall back to a prerelease with a warning), `allow` (newest wins, prereleases included), `disallow` (only prereleases available is an error).
 - `--exclude-newer`: uv's flag. Versions published after the cutoff (day granularity) are treated as if they did not exist, so a resolution can be reproduced later; it is recorded in `[solve]` and a different cutoff is a different solve input.
@@ -218,7 +223,7 @@ Behavior:
 Declare which Minecraft version and loader this instance runs (uv's `python pin`).
 
 ```bash
-mcv pin <mc> [--loader <none|fabric|neoforge>] [--lock] [--dry-run] [--prerelease <if-necessary|allow|disallow>] [--exclude-newer <YYYY-MM-DD>]
+mcv pin <mc> [--loader <none|fabric|forge|quilt|neoforge>] [--lock] [--dry-run] [--prerelease <if-necessary|allow|disallow>] [--exclude-newer <YYYY-MM-DD>]
 ```
 
 Behavior:
@@ -272,7 +277,7 @@ mcv tree -i
 
 ## mcv run
 
-Launch Minecraft game client.
+Launch Minecraft game client. Both online and offline launch are currently unavailable until mcv has an approved Minecraft authentication application and verified entitlement flow. Preparing the runtime with `mcv install <version> --assets` remains available without logging in.
 
 ```bash
 mcv run [--offline] [--account <name>] [--username <name>] [--log-level <LEVEL>]
@@ -280,28 +285,12 @@ mcv run [--offline] [--account <name>] [--username <name>] [--log-level <LEVEL>]
 
 Options:
 
-- `--offline`: Offline mode with a custom username and the stable offline UUID derived from it (skips Microsoft authentication).
+- `--offline`: Reserved for authorized offline play; currently disabled.
 - `--account`: Use specified account name (from `mcv accounts`). Defaults to active / most recently used.
-- `--username`: In-game username under offline mode.
+- `--username`: Account name for authorized offline play. Currently disabled with offline mode.
 - `--log-level`: Console level for the game's output: `off`, `error`, `warn`, `info` (default), `debug`, `trace`. Lines without a level (JVM warnings, stack traces) are always kept, and the untruncated log still lands in `logs/latest.log`, so filtering the console loses nothing.
 
-Behavior:
-
-1. Ensures vanilla game version and libraries are installed.
-2. Ensures mod loader (Fabric / NeoForge) is installed and patched.
-3. Merges version inheritance chain and evaluates Mojang OS/Arch platform rules.
-4. Extracts native dynamic libraries to cache with stamp protection.
-5. Resolves matching Java runtime (`javaVersion.majorVersion`).
-6. Assembles JVM arguments, memory (`[launch].memory`), classpath, and game arguments.
-7. Spawns Java process and transparently passes through stdout, stderr, and exit codes.
-
-Examples:
-
-```bash
-mcv run
-mcv run --offline --username Steve
-mcv run --account AltAccount
-```
+The launch command refuses to start Java while authorization is unavailable. The runtime preparation command installs the exact Minecraft and selected compatible loader versions and downloads the corresponding libraries and assets.
 
 ---
 
@@ -311,21 +300,23 @@ Check or perform updates for mods and modpacks.
 
 ```bash
 mcv update [--check] [--target <mc|loader|mod|modpack>]
+mcv update --target modpack --from <archive> [--check]
 ```
 
 Behavior:
 
 - `--check`: Reports available newer versions without modifying files (a query, so it exits 0 even when updates exist; use `mcv lock --check` as the CI gate).
-- `mcv update`: `mcv lock --upgrade` followed by `mcv sync`, i.e. the same resolver as every other command. Backs up the lockfile to `mcv.lock.bak` first, and refuses to write anything when the upgrade has blockers.
-- `mcv update --target mc`: Moves the instance to the latest Minecraft release through the `pin --lock` path, so a mod that cannot follow is reported as a blocker and the lock is left unchanged instead of half-updated.
-- `mcv update --target loader`: Bumps the loader (Fabric/NeoForge) to the newest build for this Minecraft version.
-- `mcv update --target modpack`: Checks whether the installed Modrinth modpack has a newer release.
+- `mcv update`: resolves updated mods and stages downloads before applying the candidate lock. Refuses incomplete or unrepairable selections; backs up an existing declared-mod lockfile before applying the validated plan.
+- `mcv update --target mc`: Selects the latest Minecraft release through the `pin --lock` path and reports any mods that cannot follow.
+- `mcv update --target loader`: Checks for a newer compatible Fabric, Forge, Quilt or NeoForge build; installs it before updating the declaration.
+- `mcv update --target modpack`: Without an archive, checks Modrinth for a matching project name and reports available versions. This lookup does not install anything.
+- `mcv update --target modpack --from <archive>`: Upgrade a client instance from the chosen local archive of the same declared pack and source. `--check` previews changes without modifying the instance. Conflicts with local files are reported rather than silently overwritten; see [modpack support](modpack-support.md).
 
 ---
 
 ## mcv login / mcv logout / mcv accounts
 
-Microsoft Xbox Live Title authentication management.
+Manage local Minecraft account records and configuration.
 
 ```bash
 mcv login
@@ -333,13 +324,11 @@ mcv logout <name|--all>
 mcv accounts [--json]
 ```
 
-`mcv login` workflow (Device Code flow):
+Online login, token refresh, and offline launch are unavailable until mcv's own Microsoft application is approved to access the Minecraft service and the entitlement flow is verified. The program does not borrow another launcher's application ID.
 
-1. Requests device code from Microsoft OAuth endpoint.
-2. Prints verification URL and user code in terminal.
-3. Polls token -> exchanges for XBL token -> XSTS token -> Minecraft token.
-4. Fetches player profile (UUID + username) and saves into `~/.mcv/auth.json` (permissions `0600`).
-5. Supports multiple accounts and silent auto-refresh on token expiration.
+Use `mcv config set microsoft-client-id <UUID>` or the `MCV_MICROSOFT_CLIENT_ID` environment variable for an authorized public application. The environment takes precedence; configuring a UUID alone does not grant access. Existing account records remain local and are not silently refreshed under another application. Older records require authorized reauthentication.
+
+`mcv accounts` lists accounts without displaying tokens. `mcv logout` removes the chosen local record; it does not revoke tokens at Microsoft. Unreadable account data is not overwritten. Account files are saved atomically with owner-only permissions.
 
 ---
 
@@ -470,7 +459,8 @@ Supported keys:
 |---|---|---|
 | `curseforge-key` | Authorized API key (masked on read; environment takes precedence) | empty |
 | `curseforge-source` | `auto`, `official`, `mcim` | `auto` |
-| `mirror` | Loader installer source: `auto`, `official`, `bmclapi`, `lightspeed` | `auto` |
+| `mirror` | Source for checksum-pinned, eligible redistributable artifacts: `auto`, `official`, `bmclapi`, `lightspeed` | `auto` |
+| `microsoft-client-id` | Approved mcv-owned OAuth application UUID (environment takes precedence; online authentication remains unavailable pending approval) | empty |
 | `proxy-url` | HTTP/HTTPS network proxy (unset = use environment or connect directly) | unset |
 | `concurrency` | Concurrent downloads | 16 |
 | `log-level` | Console level for `mcv run` / `mcvx run`: `off`, `error`, `warn`, `info`, `debug`, `trace` | info |
@@ -519,4 +509,4 @@ mcvx export [-o <path>]
 mcvx deploy <target> [--remote-dir <path>] [--port <ssh-port>] [--identity <key>] [--run] [--agree-eula] [--memory <size>]
 ```
 
-Export creates a lightweight archive of the instance declaration, lock, `config/`, server settings and files with no download URL. Deploy transfers this archive using SSH/SCP; the remote machine must already have `mcvx` available. This is a configuration bundle, not a full server backup. With `--run`, remote initialization and a detached server launch are attempted. To authorize remote EULA acceptance, pass `--agree-eula` explicitly.
+Export creates a lightweight archive of the instance declaration, lock, `config/`, server settings and files with no download URL. Deploy transfers this archive using OpenSSH with SFTP-mode SCP (the client must support `scp -s`, and the server must support SFTP); the remote machine must already have `mcvx` available. This is a configuration bundle, not a full server backup. With `--run`, remote initialization and a detached server launch are attempted. A missing or failed remote runtime produces a nonzero exit. A running process does not guarantee that Minecraft has finished starting; check its server log. The default remote path is `~/mc-server` in the remote user's home. To authorize remote EULA acceptance, pass `--agree-eula` explicitly.

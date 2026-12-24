@@ -1,35 +1,43 @@
 use std::collections::BTreeMap;
-use std::time::{Duration, SystemTime};
+use std::fs;
+use std::io::{ErrorKind, Write};
+use std::path::Path;
+use std::time::SystemTime;
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::core::config::Config;
 use crate::core::paths;
-use crate::net::download::Downloader;
 
-/// Xbox Title ID（Minecraft Java 官方客户端，MinecraftAuth 库同款）。
-/// 注意：这是 Xbox LIVE Title 认证体系（login.live.com），不是 Azure AD 应用。
-const CLIENT_ID: &str = "00000000402b5328";
-const SCOPE: &str = "service::user.auth.xboxlive.com::MBI_SSL";
-const DEVICE_CODE_URL: &str = "https://login.live.com/oauth20_connect.srf";
-const TOKEN_URL: &str = "https://login.live.com/oauth20_token.srf";
-const XBL_URL: &str = "https://user.auth.xboxlive.com/user/authenticate";
-const XSTS_URL: &str = "https://xsts.auth.xboxlive.com/xsts/authorize";
-const MC_LOGIN_URL: &str = "https://api.minecraftservices.com/authentication/login_with_xbox";
-const MC_PROFILE_URL: &str = "https://api.minecraftservices.com/minecraft/profile";
+// Microsoft Entra registration gives a public application its own client ID.
+// Minecraft Services additionally requires app authorization. No third-party Title
+// identity, client secret, or unverified authentication fallback is bundled here.
+const ONLINE_AUTH_PENDING: &str = "online Minecraft authentication is unavailable until mcv has an approved Microsoft application and Minecraft Services access";
+const OFFLINE_AUTH_PENDING: &str = "offline Minecraft launch is unavailable until mcv has an approved Microsoft application and verified Minecraft Services access; local account data alone cannot verify ownership";
 
 #[derive(Serialize, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
 pub struct Account {
     pub username: String,
     pub uuid: String,
     pub access_token: String,
     pub refresh_token: String,
+    /// Application which issued the Microsoft refresh token. Older accounts have no
+    /// such provenance; they must not be silently migrated to a new application's credentials.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub microsoft_client_id: Option<String>,
+    /// Reserved local metadata for a future authorized entitlement flow. This
+    /// user-editable timestamp is not proof of entitlement and cannot authorize
+    /// launch in this build. Preserve existing values without trusting them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entitlement_verified_at: Option<i64>,
     pub expires_at: i64,
     pub last_used: i64,
 }
 
 #[derive(Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 pub struct Auth {
     #[serde(default)]
     pub accounts: BTreeMap<String, Account>,
@@ -37,89 +45,77 @@ pub struct Auth {
     pub active: Option<String>,
 }
 
-#[derive(Deserialize)]
-struct DeviceCodeResp {
-    device_code: String,
-    user_code: String,
-    verification_uri: String,
-    expires_in: i64,
-    interval: i64,
-    #[serde(default)]
-    message: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct TokenResp {
-    access_token: String,
-    #[serde(default)]
-    refresh_token: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct XblResp {
-    #[serde(rename = "Token")]
-    token: String,
-    #[serde(rename = "DisplayClaims")]
-    display_claims: XblClaims,
-}
-
-#[derive(Deserialize)]
-struct XblClaims {
-    xui: Vec<XblXui>,
-}
-
-#[derive(Deserialize)]
-struct XblXui {
-    uhs: String,
-}
-
-#[derive(Deserialize)]
-struct McTokenResp {
-    access_token: String,
-    expires_in: i64,
-}
-
-#[derive(Deserialize)]
-struct ProfileResp {
-    id: String,
-    name: String,
-}
-
 // ---------- 存取 ----------
 
-pub fn load_auth() -> Auth {
-    let path = paths::auth_file();
-    match std::fs::read_to_string(&path) {
-        Ok(text) => match serde_json::from_str(&text) {
-            Ok(auth) => auth,
-            Err(e) => {
-                // Do not masquerade as "no accounts": the next save would overwrite every
-                // token in a file we failed to understand.
-                crate::util::warn(format!(
-                    "{} is unreadable ({e}); leaving it untouched. Run 'mcv logout --all' to reset it.",
-                    path.display()
-                ));
-                Auth::default()
-            }
-        },
-        Err(_) => Auth::default(),
+pub fn load_auth() -> Result<Auth> {
+    load_auth_at(&paths::auth_file())
+}
+
+fn load_auth_at(path: &Path) -> Result<Auth> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if !metadata.file_type().is_file() => {
+            bail!("auth.json is not a regular file; it has been left untouched")
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Auth::default()),
+        Err(_) => bail!("failed to access auth.json; it has been left untouched"),
     }
+    let text = fs::read_to_string(path)
+        .map_err(|_| anyhow::anyhow!("failed to read auth.json; it has been left untouched"))?;
+    serde_json::from_str(&text).map_err(|_| {
+        // Serde's diagnostics can contain field values. Never show token-bearing input.
+        anyhow::anyhow!("auth.json is invalid; it has been left untouched. Repair or move the file before continuing.")
+    })
 }
 
 pub fn save_auth(auth: &Auth) -> Result<()> {
-    let path = paths::auth_file();
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    let text = serde_json::to_string_pretty(auth)?;
-    // Atomic: a crash mid-write must not truncate the file we depend on for every account
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, text).context("failed to write auth.json")?;
-    std::fs::rename(&tmp, &path).context("failed to replace auth.json")?;
+    save_auth_at(&paths::auth_file(), auth)
+}
+
+fn save_auth_at(path: &Path, auth: &Auth) -> Result<()> {
+    // Refuse to overwrite any unreadable account data, even when called independently.
+    load_auth_at(path)?;
+    let parent = path.parent().context("auth.json has no parent directory")?;
+    fs::create_dir_all(parent)?;
+    let text = serde_json::to_vec_pretty(auth).context("failed to serialize account data")?;
+    let mut tmp = tempfile::NamedTempFile::new_in(parent).context("failed to stage auth.json")?;
+    // The temp file must be private *before* any account tokens are written to it.
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+        tmp.as_file()
+            .set_permissions(fs::Permissions::from_mode(0o600))
+            .context("failed to protect account data")?;
+    }
+    tmp.write_all(&text).context("failed to write auth.json")?;
+    tmp.as_file()
+        .sync_all()
+        .context("failed to sync auth.json")?;
+    tmp.persist(path)
+        .map_err(|_| anyhow::anyhow!("failed to replace auth.json"))?;
+    Ok(())
+}
+
+/// Remove selected local credentials. This does not contact Microsoft or revoke upstream sessions.
+pub fn remove_accounts(auth: &mut Auth, all: bool, name: Option<&str>) -> Result<()> {
+    match (all, name) {
+        (true, _) => {
+            auth.accounts.clear();
+            auth.active = None;
+        }
+        (false, Some(name)) => {
+            if auth.accounts.remove(name).is_none() {
+                bail!("account '{name}' not found");
+            }
+            if auth.active.as_deref() == Some(name) {
+                auth.active = auth
+                    .accounts
+                    .iter()
+                    .max_by_key(|(_, acc)| acc.last_used)
+                    .map(|(name, _)| name.clone());
+            }
+        }
+        (false, None) => bail!("usage: mcv logout <username> or mcv logout --all"),
     }
     Ok(())
 }
@@ -141,259 +137,85 @@ pub fn pick_account<'a>(auth: &'a Auth, name: Option<&str>) -> Result<&'a Accoun
         .accounts
         .values()
         .max_by_key(|a| a.last_used)
-        .context("no account logged in. Run 'mcv login' first or use '--offline'")?;
+        .context("no account logged in; an approved application and a verified Minecraft account are required")?;
     Ok(newest)
 }
 
-// ---------- Login Flow ----------
+/// Obtain the configured application ID without ever falling back to another publisher's app.
+fn require_application(cfg: &Config) -> Result<String> {
+    cfg.effective_microsoft_client_id()?.context(
+        "configure your own approved Microsoft application with 'mcv config set microsoft-client-id <UUID>' or MCV_MICROSOFT_CLIENT_ID",
+    )
+}
 
+fn check_account_application(acc: &Account, client_id: Option<&str>) -> Result<()> {
+    let origin = acc.microsoft_client_id.as_deref().context(
+        "account was saved by an older launcher identity; re-login with an approved Microsoft application",
+    )?;
+    let origin = crate::core::config::parse_microsoft_client_id(origin)
+        .ok()
+        .flatten()
+        .context("account has an invalid application identity; re-login required")?;
+    let client_id = client_id.context(
+        "no Microsoft application configured; configure your own approved application and re-login",
+    )?;
+    if origin != client_id {
+        bail!("account belongs to a different Microsoft application; re-login required");
+    }
+    Ok(())
+}
+
+/// Check local record shape and application consistency for diagnostics only.
+/// A record satisfying these checks is still not proof of Minecraft entitlement.
+fn check_account_metadata(acc: &Account, client_id: Option<&str>) -> Result<()> {
+    check_account_application(acc, client_id)?;
+    if !acc
+        .entitlement_verified_at
+        .is_some_and(|time| time > 0 && time <= now_secs())
+    {
+        bail!(
+            "account has no recorded Minecraft entitlement verification; re-login after application approval"
+        );
+    }
+    let profile_is_valid = uuid::Uuid::parse_str(&acc.uuid).is_ok_and(|id| !id.is_nil())
+        && !acc.username.is_empty()
+        && acc.username.len() <= 16
+        && acc
+            .username
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_');
+    if !profile_is_valid {
+        bail!("stored Minecraft profile is invalid; re-login required");
+    }
+    Ok(())
+}
+
+/// No approved entitlement flow exists in this build. Even a well-formed local
+/// account record, matching GUID and recorded timestamp can be fabricated; they
+/// may be listed or removed, but cannot authorize an offline game launch.
+pub fn offline_account<'a>(_auth: &'a Auth, _name: Option<&str>) -> Result<&'a Account> {
+    bail!(OFFLINE_AUTH_PENDING)
+}
+
+/// The Microsoft device-code protocol alone does not authorize this launcher
+/// for Minecraft. Fail before opening a browser, requesting a token, or
+/// writing accounts until approved Minecraft access is available.
 pub async fn login() -> Result<String> {
     let cfg = Config::load()?;
-    let dl = Downloader::new(&cfg);
-
-    // 1. device code (Title auth: login.live.com + response_type=device_code)
-    let resp: DeviceCodeResp = dl
-        .client
-        .post(DEVICE_CODE_URL)
-        .form(&[
-            ("client_id", CLIENT_ID),
-            ("scope", SCOPE),
-            ("response_type", "device_code"),
-        ])
-        .send()
-        .await
-        .context("failed to request device code")?
-        .error_for_status()?
-        .json()
-        .await?;
-    if let Some(msg) = &resp.message {
-        crate::util::info(msg);
-    }
-    crate::util::info(format!("open browser: {}", resp.verification_uri));
-    crate::util::info(format!("enter code: {}", resp.user_code));
-
-    // 2. Poll Microsoft token
-    let token = poll_token(&dl, &resp).await?;
-    let refresh_token = token
-        .refresh_token
-        .context("Microsoft did not return refresh_token")?;
-
-    // 3. XBL -> XSTS -> Minecraft token -> profile
-    let (xbl_token, _uhs1) = xbl_authenticate(&dl, &token.access_token).await?;
-    let (xsts_token, uhs) = xsts_authorize(&dl, &xbl_token).await?;
-    let mc = mc_login(&dl, &uhs, &xsts_token).await?;
-    let profile = mc_profile(&dl, &mc.access_token).await?;
-
-    // 4. Save
-    let mut auth = load_auth();
-    let name = profile.name.clone();
-    auth.accounts.insert(
-        name.clone(),
-        Account {
-            username: profile.name,
-            uuid: profile.id,
-            access_token: mc.access_token,
-            refresh_token,
-            expires_at: SystemTime::now()
-                .duration_since(SystemTime::UNIX_EPOCH)
-                .map(|d| d.as_secs() as i64)
-                .unwrap_or(0)
-                + mc.expires_in,
-            last_used: now_secs(),
-        },
-    );
-    auth.active = Some(name.clone());
-    save_auth(&auth)?;
-    Ok(name)
+    require_application(&cfg)?;
+    bail!(ONLINE_AUTH_PENDING)
 }
 
-async fn poll_token(dl: &Downloader, device: &DeviceCodeResp) -> Result<TokenResp> {
-    let deadline = SystemTime::now() + Duration::from_secs(device.expires_in.max(0) as u64);
-    loop {
-        let wait = Duration::from_secs(device.interval.max(5) as u64);
-        tokio::time::sleep(wait).await;
-        let resp = dl
-            .client
-            .post(TOKEN_URL)
-            .form(&[
-                ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
-                ("client_id", CLIENT_ID),
-                ("device_code", &device.device_code),
-            ])
-            .send()
-            .await?;
-        let status = resp.status();
-        let text = resp.text().await?;
-        if status.is_success() {
-            return Ok(serde_json::from_str(&text)?);
-        }
-        if text.contains("authorization_pending") {
-            if SystemTime::now() > deadline {
-                bail!("authorization timed out, please try again");
-            }
-            continue;
-        }
-        bail!("failed to acquire token: {text}");
-    }
-}
-
-async fn xbl_authenticate(dl: &Downloader, ms_token: &str) -> Result<(String, String)> {
-    let body = serde_json::json!({
-        "Properties": {
-            "AuthMethod": "RPS",
-            "SiteName": "user.auth.xboxlive.com",
-            "RpsTicket": format!("t={ms_token}"),
-        },
-        "RelyingParty": "http://auth.xboxlive.com",
-        "TokenType": "JWT",
-    });
-    let resp: XblResp = dl
-        .client
-        .post(XBL_URL)
-        .header("x-xbl-contract-version", "1")
-        .json(&body)
-        .send()
-        .await?
-        .error_for_status()?
-        .json()
-        .await?;
-    let uhs = resp
-        .display_claims
-        .xui
-        .first()
-        .context("XBL response missing uhs claim")?
-        .uhs
-        .clone();
-    Ok((resp.token, uhs))
-}
-
-async fn xsts_authorize(dl: &Downloader, xbl_token: &str) -> Result<(String, String)> {
-    let body = serde_json::json!({
-        "Properties": {
-            "SandboxId": "RETAIL",
-            "UserTokens": [xbl_token],
-        },
-        "RelyingParty": "rp://api.minecraftservices.com/",
-        "TokenType": "JWT",
-    });
-    let resp = dl
-        .client
-        .post(XSTS_URL)
-        .header("x-xbl-contract-version", "1")
-        .json(&body)
-        .send()
-        .await?;
-    let status = resp.status();
-    let text = resp.text().await?;
-    if !status.is_success() {
-        if text.contains("2148916233") {
-            bail!("account is under age (requires parental consent) and cannot log in");
-        }
-        bail!("XSTS authorization failed: {text}");
-    }
-    let resp: XblResp = serde_json::from_str(&text)?;
-    let uhs = resp
-        .display_claims
-        .xui
-        .first()
-        .context("XSTS response missing uhs claim")?
-        .uhs
-        .clone();
-    Ok((resp.token, uhs))
-}
-
-async fn mc_login(dl: &Downloader, uhs: &str, xsts_token: &str) -> Result<McTokenResp> {
-    let body = serde_json::json!({
-        "identityToken": format!("XBL3.0 x={uhs};{xsts_token}"),
-    });
-    let resp: McTokenResp = dl
-        .client
-        .post(MC_LOGIN_URL)
-        .json(&body)
-        .send()
-        .await?
-        .error_for_status()
-        .context("Minecraft authentication failed (account might not own Minecraft Java Edition)")?
-        .json()
-        .await?;
-    Ok(resp)
-}
-
-async fn mc_profile(dl: &Downloader, mc_token: &str) -> Result<ProfileResp> {
-    let resp = dl
-        .client
-        .get(MC_PROFILE_URL)
-        .bearer_auth(mc_token)
-        .send()
-        .await?;
-    let status = resp.status();
-    let text = resp.text().await?;
-    if status == 404 {
-        bail!("this account does not own Minecraft Java Edition (profile not found)");
-    }
-    if !status.is_success() {
-        bail!("failed to fetch profile: {text}");
-    }
-    Ok(serde_json::from_str(&text)?)
-}
-
-// ---------- Refresh ----------
-
-/// Refresh access token using refresh_token
-pub async fn refresh(acc: &Account) -> Result<Account> {
-    let cfg = Config::load()?;
-    let dl = Downloader::new(&cfg);
-
-    let resp = dl
-        .client
-        .post(TOKEN_URL)
-        .form(&[
-            ("grant_type", "refresh_token"),
-            ("client_id", CLIENT_ID),
-            ("refresh_token", &acc.refresh_token),
-            ("scope", SCOPE),
-        ])
-        .send()
-        .await?
-        .error_for_status()?
-        .json::<TokenResp>()
-        .await?;
-    let refresh_token = resp
-        .refresh_token
-        .unwrap_or_else(|| acc.refresh_token.clone());
-
-    let (xbl_token, _) = xbl_authenticate(&dl, &resp.access_token).await?;
-    let (xsts_token, uhs) = xsts_authorize(&dl, &xbl_token).await?;
-    let mc = mc_login(&dl, &uhs, &xsts_token).await?;
-    let profile = mc_profile(&dl, &mc.access_token).await?;
-
-    Ok(Account {
-        username: profile.name,
-        uuid: profile.id,
-        access_token: mc.access_token,
-        refresh_token,
-        expires_at: now_secs() + mc.expires_in,
-        last_used: now_secs(),
-    })
-}
-
-/// Retrieve valid account, automatically refreshing token if expired
+/// Online launch is also gated pending authorization. An apparently unexpired
+/// access token is not proof of current entitlement or application provenance.
+/// Do not refresh anything until the issuing application is approved; even then,
+/// only tokens belonging to that application may be refreshed.
 pub async fn valid_account(auth: &mut Auth, name: Option<&str>) -> Result<Account> {
-    let acc = pick_account(auth, name)?.clone();
-    let expired = acc.expires_at > 0 && acc.expires_at <= now_secs();
-    if !expired {
-        return Ok(acc);
-    }
-    crate::util::info(format!(
-        "account token for '{}' expired, refreshing...",
-        acc.username
-    ));
-    let new = refresh(&acc).await?;
-    let uname = new.username.clone();
-    auth.accounts.insert(uname.clone(), new);
-    auth.active = Some(uname.clone());
-    save_auth(auth)?;
-    Ok(auth.accounts[&uname].clone())
+    let acc = pick_account(auth, name)?;
+    let cfg = Config::load()?;
+    let client_id = cfg.effective_microsoft_client_id()?;
+    check_account_metadata(acc, client_id.as_deref())?;
+    bail!(ONLINE_AUTH_PENDING)
 }
 
 fn now_secs() -> i64 {
@@ -401,4 +223,218 @@ fn now_secs() -> i64 {
         .duration_since(SystemTime::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const APPLICATION: &str = "12345678-1234-4234-8234-123456789abc";
+    const OTHER_APPLICATION: &str = "12345678-1234-4234-8234-123456789abd";
+    const DUMMY_ACCESS: &str = "dummy-fixture-access";
+    const DUMMY_REFRESH: &str = "dummy-fixture-refresh";
+
+    fn account(name: &str, last_used: i64) -> Account {
+        Account {
+            username: name.to_owned(),
+            uuid: "12345678123442348234123456789abc".to_owned(),
+            access_token: DUMMY_ACCESS.to_owned(),
+            refresh_token: DUMMY_REFRESH.to_owned(),
+            microsoft_client_id: Some(APPLICATION.to_owned()),
+            entitlement_verified_at: Some(1),
+            expires_at: 1, // Synthetic fixture only; no ownership is inferred.
+            last_used,
+        }
+    }
+
+    fn two_accounts() -> Auth {
+        Auth {
+            accounts: BTreeMap::from([
+                ("Older".to_owned(), account("Older", 1)),
+                ("Newer".to_owned(), account("Newer", 2)),
+            ]),
+            active: Some("Older".to_owned()),
+        }
+    }
+
+    fn error_text<T>(result: Result<T>) -> String {
+        result.err().expect("expected a refusal").to_string()
+    }
+
+    #[test]
+    fn legacy_credentials_are_loaded_without_claiming_application_or_entitlement() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("auth.json");
+        let legacy = serde_json::json!({
+            "accounts": {
+                "Legacy": {
+                    "username": "Legacy",
+                    "uuid": "12345678123442348234123456789abc",
+                    "access_token": DUMMY_ACCESS,
+                    "refresh_token": DUMMY_REFRESH,
+                    "expires_at": 10,
+                    "last_used": 1
+                }
+            },
+            "active": "Legacy"
+        })
+        .to_string();
+        fs::write(&path, &legacy).unwrap();
+
+        let auth = load_auth_at(&path).unwrap();
+        let saved = &auth.accounts["Legacy"];
+        assert_eq!(saved.access_token, DUMMY_ACCESS);
+        assert_eq!(saved.refresh_token, DUMMY_REFRESH);
+        assert!(saved.microsoft_client_id.is_none());
+        assert!(saved.entitlement_verified_at.is_none());
+        assert!(
+            error_text(offline_account(&auth, None))
+                .contains("offline Minecraft launch is unavailable")
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), legacy);
+    }
+
+    #[test]
+    fn malformed_credentials_are_never_overwritten_or_exposed_in_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("auth.json");
+        // Serde normally reports invalid field values in its diagnostics.
+        let malformed = format!(r#"{{"accounts":"{DUMMY_REFRESH}"}}"#);
+        fs::write(&path, &malformed).unwrap();
+        let load_error = error_text(load_auth_at(&path));
+        assert!(load_error.contains("left untouched"));
+        assert!(!load_error.contains(DUMMY_REFRESH));
+        let save_error = error_text(save_auth_at(&path, &two_accounts()));
+        assert!(!save_error.contains(DUMMY_REFRESH));
+        assert_eq!(fs::read_to_string(&path).unwrap(), malformed);
+    }
+
+    #[test]
+    fn missing_file_is_empty_but_read_failure_is_not() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(
+            load_auth_at(&dir.path().join("missing.json"))
+                .unwrap()
+                .accounts
+                .is_empty()
+        );
+        assert!(load_auth_at(dir.path()).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symbolic_link_account_file_is_never_replaced() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("external.json");
+        let path = dir.path().join("auth.json");
+        fs::write(&target, "{}").unwrap();
+        symlink(&target, &path).unwrap();
+        assert!(load_auth_at(&path).is_err());
+        assert!(save_auth_at(&path, &two_accounts()).is_err());
+        assert!(fs::symlink_metadata(path).unwrap().file_type().is_symlink());
+        assert_eq!(fs::read_to_string(target).unwrap(), "{}");
+    }
+
+    #[test]
+    fn persistence_is_private_atomic_and_keeps_origin_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".mcv").join("auth.json");
+        save_auth_at(&path, &two_accounts()).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        // A fixed-name temp file from an interrupted older client is not used or overwritten.
+        let stale = path.with_extension("json.tmp");
+        fs::write(&stale, "sentinel").unwrap();
+        let mut auth = load_auth_at(&path).unwrap();
+        assert_eq!(
+            auth.accounts["Older"].microsoft_client_id.as_deref(),
+            Some(APPLICATION)
+        );
+        assert_eq!(auth.accounts["Older"].entitlement_verified_at, Some(1));
+        remove_accounts(&mut auth, false, Some("Older")).unwrap();
+        save_auth_at(&path, &auth).unwrap();
+        let restored = load_auth_at(&path).unwrap();
+        assert_eq!(restored.active.as_deref(), Some("Newer"));
+        assert_eq!(restored.accounts.len(), 1);
+        assert_eq!(restored.accounts["Newer"].refresh_token, DUMMY_REFRESH);
+        assert_eq!(fs::read_to_string(stale).unwrap(), "sentinel");
+        assert_eq!(fs::read_dir(path.parent().unwrap()).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn selection_and_local_logout_keep_a_coherent_active_account() {
+        let mut auth = two_accounts();
+        assert_eq!(pick_account(&auth, None).unwrap().username, "Older");
+        assert_eq!(
+            pick_account(&auth, Some("Newer")).unwrap().username,
+            "Newer"
+        );
+        assert!(pick_account(&auth, Some("Unknown")).is_err());
+        assert!(remove_accounts(&mut auth, false, None).is_err());
+        assert!(remove_accounts(&mut auth, false, Some("Unknown")).is_err());
+        assert_eq!(auth.accounts.len(), 2);
+        auth.active = None;
+        assert_eq!(pick_account(&auth, None).unwrap().username, "Newer");
+        auth.active = Some("Older".to_owned());
+        remove_accounts(&mut auth, false, Some("Older")).unwrap();
+        assert_eq!(auth.active.as_deref(), Some("Newer"));
+        remove_accounts(&mut auth, true, None).unwrap();
+        assert!(auth.accounts.is_empty());
+        assert!(auth.active.is_none());
+    }
+
+    #[test]
+    fn locally_fabricated_entitlement_record_cannot_authorize_offline_launch() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("auth.json");
+        save_auth_at(&path, &two_accounts()).unwrap();
+        let original = fs::read(&path).unwrap();
+        let auth = load_auth_at(&path).unwrap();
+
+        // The fake record is intentionally well-formed, matches the application
+        // and has a past entitlement timestamp. These are metadata, not proof.
+        for account in auth.accounts.values() {
+            assert!(check_account_metadata(account, Some(APPLICATION)).is_ok());
+        }
+        for name in [None, Some("Older"), Some("Newer"), Some("Arbitrary")] {
+            let error = error_text(offline_account(&auth, name));
+            assert!(
+                error.contains("offline Minecraft launch is unavailable"),
+                "{error}"
+            );
+            assert!(!error.contains(DUMMY_ACCESS));
+            assert!(!error.contains(DUMMY_REFRESH));
+        }
+        assert_eq!(fs::read(&path).unwrap(), original);
+    }
+
+    #[test]
+    fn metadata_diagnostics_reject_wrong_application_missing_marker_and_invalid_profile() {
+        let mut acc = account("Older", 1);
+        assert!(check_account_metadata(&acc, Some(APPLICATION)).is_ok());
+        assert!(
+            error_text(check_account_metadata(&acc, None)).contains("no Microsoft application")
+        );
+        assert!(
+            error_text(check_account_metadata(&acc, Some(OTHER_APPLICATION)))
+                .contains("different Microsoft application")
+        );
+        acc.entitlement_verified_at = None;
+        assert!(
+            error_text(check_account_metadata(&acc, Some(APPLICATION)))
+                .contains("no recorded Minecraft entitlement")
+        );
+        acc.entitlement_verified_at = Some(now_secs() + 600);
+        assert!(check_account_metadata(&acc, Some(APPLICATION)).is_err());
+        acc.entitlement_verified_at = Some(1);
+        acc.uuid = "not-a-profile".to_owned();
+        assert!(check_account_metadata(&acc, Some(APPLICATION)).is_err());
+    }
 }

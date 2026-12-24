@@ -581,11 +581,28 @@ pub(crate) async fn ensure_neoforge_client_installer(
     loader_version: &str,
     output_path: &Path,
 ) -> Result<()> {
+    ensure_client_installer(mc, loader_version, LoaderType::NeoForge, output_path).await
+}
+
+pub(crate) async fn ensure_forge_client_installer(
+    mc: &str,
+    loader_version: &str,
+    output_path: &Path,
+) -> Result<()> {
+    ensure_client_installer(mc, loader_version, LoaderType::Forge, output_path).await
+}
+
+async fn ensure_client_installer(
+    mc: &str,
+    loader_version: &str,
+    loader_type: LoaderType,
+    output_path: &Path,
+) -> Result<()> {
     validate_version(mc)?;
     validate_version(loader_version)?;
     let context = ServerContext {
         minecraft_version: mc.to_owned(),
-        loader_type: LoaderType::NeoForge,
+        loader_type,
         loader_version: loader_version.to_owned(),
         override_dirs: vec![],
     };
@@ -595,7 +612,7 @@ pub(crate) async fn ensure_neoforge_client_installer(
     let (official, _) = forge_installer_paths(&context);
     let hash = official_installer_checksum(&client, &official)
         .await
-        .context("No trusted official checksum for NeoForge client installer")?;
+        .context("No trusted official checksum for client loader installer")?;
     if output_path.is_file()
         && compute_hash(output_path, detect_hash_algorithm(Some(&hash))?)
             .await

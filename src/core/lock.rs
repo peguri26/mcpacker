@@ -11,11 +11,11 @@ pub struct Lock {
     pub version: u32,
     pub minecraft: MinecraftLock,
     /// How this lock was solved — enough to tell whether it still matches the declaration
-    /// offline (ADR 0002 §7). Absent in locks written before this section existed.
+    /// offline. Absent in locks written before this section existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub solve: Option<SolveLock>,
     /// `"<path>/<filename>"` entries this lock superseded. `sync` deletes them: without the
-    /// record they would look like untracked local files and be preserved forever (ADR 0001).
+    /// record they would look like untracked local files and be preserved forever.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub superseded: Vec<String>,
     #[serde(default)]

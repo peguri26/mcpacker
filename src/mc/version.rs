@@ -1,4 +1,9 @@
-use anyhow::{Context, Result};
+use crate::server_pack::utils::{
+    create_safe_output_root, safe_destination, validate_relative_path,
+};
+use anyhow::{Context, Result, bail};
+use std::io::Write;
+use std::path::{Path, PathBuf};
 
 use crate::core::paths;
 use crate::mc::manifest::{
@@ -21,12 +26,59 @@ pub async fn ensure_manifest(
     let v = resolve_version(&manifest, spec, type_filter)?;
 
     // 1. Version JSON
-    let vj_path = paths::version_json_path(&v.id);
+    validate_version_id(&v.id)?;
+    if v.sha1.len() != 40 || !v.sha1.bytes().all(|b| b.is_ascii_hexdigit()) {
+        bail!("Version manifest has an invalid SHA-1 digest");
+    }
+    let vj_path = checked_version_json(&v.id)?;
     dl.download_to(&v.url, &vj_path, Some(&v.sha1)).await?;
     let vtext = std::fs::read_to_string(&vj_path)?;
     let vj: VersionJson = serde_json::from_str(&vtext).context("failed to parse version JSON")?;
-
+    verify_manifest_identity(&vj, &v.id)?;
     Ok(vj)
+}
+
+fn verify_manifest_identity(vj: &VersionJson, expected: &str) -> Result<()> {
+    if vj.id != expected {
+        bail!("Downloaded Minecraft manifest id does not match the selected version");
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_version_id(id: &str) -> Result<()> {
+    let path = validate_relative_path(id)?;
+    if path.components().count() != 1 {
+        bail!("Version id must be one safe path component");
+    }
+    Ok(())
+}
+
+pub(crate) fn checked_version_json(id: &str) -> Result<PathBuf> {
+    validate_version_id(id)?;
+    let root = paths::versions_dir();
+    create_safe_output_root(&root)?;
+    safe_destination(&root, &Path::new(id).join(format!("{id}.json")))
+}
+
+pub(crate) fn load_cached_profile(id: &str, parent: &str) -> Result<Option<VersionJson>> {
+    let path = checked_version_json(id)?;
+    if !path.exists() {
+        return Ok(None);
+    }
+    let profile: VersionJson = serde_json::from_str(&std::fs::read_to_string(path)?)?;
+    if profile.id != id || profile.inherits_from.as_deref() != Some(parent) {
+        bail!("Cached loader profile does not match selected Minecraft/loader versions");
+    }
+    Ok(Some(profile))
+}
+
+pub(crate) fn write_profile_atomic(profile: &VersionJson) -> Result<()> {
+    let file = checked_version_json(&profile.id)?;
+    let mut temp =
+        tempfile::NamedTempFile::new_in(file.parent().context("missing version directory")?)?;
+    temp.write_all(&serde_json::to_vec_pretty(profile)?)?;
+    temp.persist(file)?;
+    Ok(())
 }
 
 /// Install client runtime, libraries and asset index after fetching its verified manifest.
@@ -71,22 +123,43 @@ pub async fn ensure_version(
 /// exported pack must name the build the instance actually runs — a `.mrpack` without a loader
 /// dependency imports as a vanilla instance.
 pub fn installed_loader_version(mc: &str, loader: &str) -> Option<String> {
-    let prefix = match loader {
-        "fabric" => format!("{mc}-fabric-loader-"),
-        "neoforge" => "neoforge-".to_string(),
-        _ => return None,
-    };
-    let mut found: Vec<String> = std::fs::read_dir(crate::core::paths::versions_dir())
+    let mut installed = std::fs::read_dir(paths::versions_dir())
         .ok()?
         .flatten()
-        .filter_map(|e| {
-            let name = e.file_name().to_string_lossy().to_string();
-            let ver = name.strip_prefix(&prefix)?.to_string();
-            if ver.is_empty() { None } else { Some(ver) }
+        .filter_map(|entry| {
+            let id = entry.file_name().into_string().ok()?;
+            let ver = match loader {
+                "fabric" => id.strip_prefix(&format!("{mc}-fabric-loader-"))?,
+                "forge" => id.strip_prefix(&format!("{mc}-forge-"))?,
+                "quilt" => id
+                    .strip_prefix("quilt-loader-")?
+                    .strip_suffix(&format!("-{mc}"))?,
+                "neoforge" => id.strip_prefix("neoforge-")?,
+                _ => return None,
+            }
+            .to_string();
+            if ver.is_empty() || validate_version_id(&id).is_err() {
+                return None;
+            }
+            let metadata = std::fs::symlink_metadata(entry.path()).ok()?;
+            if !metadata.is_dir() || metadata.file_type().is_symlink() {
+                return None;
+            }
+            let profile_path = entry.path().join(format!("{id}.json"));
+            let metadata = std::fs::symlink_metadata(&profile_path).ok()?;
+            if !metadata.is_file() || metadata.file_type().is_symlink() {
+                return None;
+            }
+            let profile: VersionJson =
+                serde_json::from_reader(std::fs::File::open(profile_path).ok()?).ok()?;
+            if profile.id != id || profile.inherits_from.as_deref() != Some(mc) {
+                return None;
+            }
+            Some((metadata.modified().ok()?, ver))
         })
-        .collect();
-    found.sort();
-    found.pop()
+        .collect::<Vec<_>>();
+    installed.sort();
+    installed.pop().map(|(_, version)| version)
 }
 
 /// Download libraries concurrently after filtering platform rules, then publish the official
@@ -216,9 +289,25 @@ pub async fn latest_loader_version(dl: &Downloader, mc: &str, loader: &str) -> O
                 .and_then(|e| e["loader"]["version"].as_str())
                 .map(|s| s.to_string())
         }
+        "forge" => crate::mc::forge::latest_version_for_mc(dl, mc).await.ok(),
+        "quilt" => crate::mc::quilt::latest_version_for_mc(dl, mc).await.ok(),
         "neoforge" => crate::mc::neoforge::latest_version_for_mc(dl, mc)
             .await
             .ok(),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn downloaded_vanilla_manifest_must_match_selected_id() {
+        let profile: VersionJson = serde_json::from_str(r#"{"id":"1.21.1"}"#).unwrap();
+        assert!(verify_manifest_identity(&profile, "1.21.1").is_ok());
+        assert!(verify_manifest_identity(&profile, "1.20.1").is_err());
+        for invalid in ["../outside", "/tmp/evil", "nested/file", ""] {
+            assert!(validate_version_id(invalid).is_err());
+        }
     }
 }

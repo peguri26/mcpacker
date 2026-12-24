@@ -1,6 +1,7 @@
 pub mod assets;
 pub mod curseforge;
 pub mod fabric;
+pub mod forge;
 pub mod index;
 pub mod jarfacts;
 pub mod manifest;
@@ -9,6 +10,7 @@ pub mod modrinth;
 pub mod modsync;
 pub mod neoforge;
 pub mod plan;
+pub mod quilt;
 pub mod resolve;
 pub mod rules;
 pub mod source;

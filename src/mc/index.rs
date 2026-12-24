@@ -140,7 +140,7 @@ fn edges(dependencies: &[modrinth::Dependency]) -> Vec<Edge> {
             };
             // Modrinth declares no version ranges, and a parent's `version_id` is a hint rather
             // than a constraint, so the requirement stays `Any` and the newest compatible version
-            // wins (ADR 0002).
+            // wins.
             Some(Edge {
                 project,
                 kind,

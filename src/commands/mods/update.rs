@@ -6,7 +6,15 @@ use crate::core::lock::Lock;
 use crate::net::download::Downloader;
 
 /// Check or perform updates
-pub async fn run(check: bool, target: Option<&str>, json: bool) -> Result<()> {
+pub async fn run(
+    check: bool,
+    target: Option<&str>,
+    archive: Option<&std::path::Path>,
+    json: bool,
+) -> Result<()> {
+    if archive.is_some() && target != Some("modpack") {
+        anyhow::bail!("--from is only supported with --target modpack");
+    }
     let dir = std::env::current_dir()?;
     let inst = Instance::load(&dir)?;
     let cfg = Config::load()?;
@@ -15,6 +23,9 @@ pub async fn run(check: bool, target: Option<&str>, json: bool) -> Result<()> {
 
     match target {
         Some("modpack") => {
+            if let Some(archive) = archive {
+                return crate::mc::modpack::upgrade_zip(&dl, &dir, archive, check).await;
+            }
             return update_modpack(&dl, &dir).await;
         }
         Some("mc") => {
@@ -73,22 +84,17 @@ pub async fn run(check: bool, target: Option<&str>, json: bool) -> Result<()> {
         anyhow::bail!("mcv.lock was left unchanged");
     }
 
-    let bak = dir.join("mcv.lock.bak");
-    if lock.mods.iter().any(|m| m.declared) {
-        std::fs::copy(dir.join("mcv.lock"), &bak).ok();
-        crate::util::info("backed up current lockfile to mcv.lock.bak");
-    }
-
-    crate::commands::mods::lock::write_lock(&dir, &inst, lock, &plan, &target).await?;
-
-    let lock = Lock::load(&dir)?;
-    let sync_plan =
-        crate::mc::modsync::ModSync::plan_sync(&dir, &lock, crate::mc::modsync::SideFilter::All)?;
-    if sync_plan.to_download.is_empty() && sync_plan.to_delete.is_empty() {
-        crate::util::info("mods updated; the files were already in place");
-        return Ok(());
-    }
-    let report = crate::mc::modsync::ModSync::apply(&dl, &dir, &sync_plan).await?;
+    // Do not publish a new lock (or claim success) if any selected file cannot be
+    // repaired. ModSync applies the candidate and saves it after downloads succeed.
+    let prepared =
+        crate::commands::mods::lock::prepare_lock(&dir, &inst, lock.clone(), &plan, &target)
+            .await?;
+    let sync_plan = crate::mc::modsync::ModSync::plan_sync(
+        &dir,
+        &prepared,
+        crate::mc::modsync::SideFilter::All,
+    )?;
+    let report = apply_upgrade(&dl, &dir, &lock, &sync_plan).await?;
     let del_note = if report.deleted > 0 {
         format!(" ({} obsolete files removed)", report.deleted)
     } else {
@@ -103,6 +109,27 @@ pub async fn run(check: bool, target: Option<&str>, json: bool) -> Result<()> {
         report.target_mod_count, report.downloaded
     ));
     Ok(())
+}
+
+async fn apply_upgrade(
+    dl: &Downloader,
+    dir: &std::path::Path,
+    old: &Lock,
+    plan: &crate::mc::modsync::SyncPlan,
+) -> Result<crate::mc::modsync::SyncReport> {
+    plan.ensure_repairable()?;
+    if old.mods.iter().any(|m| m.declared) {
+        use crate::server_pack::utils::checked_destination;
+        use std::path::Path;
+        let original = checked_destination(dir, Path::new("mcv.lock"))?;
+        let backup = checked_destination(dir, Path::new("mcv.lock.bak"))?;
+        let mut staged = tempfile::NamedTempFile::new_in(dir)?;
+        std::io::copy(&mut std::fs::File::open(original)?, staged.as_file_mut())?;
+        staged.as_file().sync_all()?;
+        staged.persist(backup)?;
+        crate::util::info("backed up current lockfile to mcv.lock.bak");
+    }
+    crate::mc::modsync::ModSync::apply(dl, dir, plan).await
 }
 
 /// Modpack update checker
@@ -140,7 +167,7 @@ async fn update_modpack(dl: &Downloader, dir: &std::path::Path) -> Result<()> {
         crate::util::info(format!("modpack is up to date ({})", mp.version));
     } else {
         crate::util::info(format!(
-            "[update available] {}: {} -> {} (download the new zip and run 'mcv install' to upgrade)",
+            "[update available] {}: {} -> {} (select the correct updated archive and run 'mcv update --target modpack --from <archive>')",
             mp.name, mp.version, latest_ver
         ));
     }
@@ -197,66 +224,32 @@ async fn update_loader(dl: &Downloader, dir: &std::path::Path, check: bool) -> R
         anyhow::bail!("instance has no mod loader configured (loader = 'none')");
     }
 
-    let vanilla = crate::mc::version::ensure_version(dl, &inst.instance.minecraft, None).await?;
-    let mc = &vanilla.id;
-
-    match loader.as_str() {
-        "fabric" => {
-            let url = format!("https://meta.fabricmc.net/v2/versions/loader/{mc}");
-            let text = dl.get_text(&url).await?;
-            let entries: Vec<serde_json::Value> = serde_json::from_str(&text)?;
-            let latest = entries
-                .first()
-                .and_then(|e| e["loader"]["version"].as_str())
-                .context("no Fabric loader versions found for this Minecraft version")?;
-
-            let current_loader = inst.instance.loader_version.as_deref().unwrap_or("default");
-            if current_loader == latest {
-                crate::util::info(format!("Fabric loader is already at latest ({latest})"));
-                return Ok(());
-            }
-
-            if check {
-                crate::util::info(format!(
-                    "[update available] Fabric loader: {current_loader} -> {latest}"
-                ));
-                return Ok(());
-            }
-
-            crate::util::info(format!(
-                "updating Fabric loader: {current_loader} -> {latest}..."
-            ));
-            inst.instance.loader_version = Some(latest.to_string());
-            inst.save(dir)?;
-            crate::mc::fabric::ensure_installed(dl, mc, Some(latest)).await?;
-            crate::util::info(format!("Fabric loader updated to {latest}."));
-        }
-        "neoforge" => {
-            let latest = crate::mc::neoforge::latest_version_for_mc(dl, mc).await?;
-            let current_loader = inst.instance.loader_version.as_deref().unwrap_or("default");
-            if current_loader == latest {
-                crate::util::info(format!("NeoForge is already at latest ({latest})"));
-                return Ok(());
-            }
-
-            if check {
-                crate::util::info(format!(
-                    "[update available] NeoForge: {current_loader} -> {latest}"
-                ));
-                return Ok(());
-            }
-
-            crate::util::info(format!(
-                "updating NeoForge: {current_loader} -> {latest}..."
-            ));
-            inst.instance.loader_version = Some(latest.clone());
-            inst.save(dir)?;
-            crate::mc::neoforge::ensure_installed(dl, mc, Some(&latest)).await?;
-            crate::util::info(format!("NeoForge updated to {latest}."));
-        }
-        other => anyhow::bail!("unknown loader: {other}"),
+    let manifest = crate::mc::version::ensure_manifest(dl, &inst.instance.minecraft, None).await?;
+    let mc = &manifest.id;
+    let latest = crate::mc::version::latest_loader_version(dl, mc, loader)
+        .await
+        .with_context(|| format!("No supported {loader} builds for Minecraft {mc}"))?;
+    let current = inst.instance.loader_version.as_deref().unwrap_or("default");
+    if current == latest {
+        crate::util::info(format!("{loader} loader is already at latest ({latest})"));
+        return Ok(());
     }
-
+    if check {
+        crate::util::info(format!(
+            "[update available] {loader} loader: {current} -> {latest}"
+        ));
+        return Ok(());
+    }
+    crate::util::info(format!(
+        "updating {loader} loader: {current} -> {latest}..."
+    ));
+    // Install first, then publish the new loader choice. Failed installation leaves the
+    // previous declaration intact and usable.
+    crate::mc::version::ensure_version(dl, mc, None).await?;
+    crate::commands::instance::ensure_client_loader(dl, mc, loader, Some(&latest)).await?;
+    inst.instance.loader_version = Some(latest.clone());
+    inst.save(dir)?;
+    crate::util::info(format!("{loader} loader updated to {latest}."));
     Ok(())
 }
 
@@ -270,4 +263,71 @@ fn urlencode(s: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::lock::LockedMod;
+    use crate::mc::modsync::{ModSync, SideFilter};
+
+    #[tokio::test]
+    async fn upgrade_with_unrepairable_file_preserves_the_previous_lock() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let mut old = Lock::new("1.21.1", "");
+        std::fs::create_dir(dir.join("mods")).unwrap();
+        std::fs::write(dir.join("mods/declared.jar"), b"old mod").unwrap();
+        let declared = LockedMod {
+            slug: "declared".into(),
+            project_id: "".into(),
+            version_id: "".into(),
+            version_number: "".into(),
+            name: "declared".into(),
+            filename: "declared.jar".into(),
+            sha1: crate::util::sha1_hex(b"old mod"),
+            url: "".into(),
+            fallback_urls: Vec::new(),
+            size: 7,
+            path: "mods".into(),
+            declared: true,
+            dependencies: Vec::new(),
+            side: "both".into(),
+            client_env: None,
+            server_env: None,
+        };
+        old.mods.push(declared);
+        old.save(dir).unwrap();
+        let original = std::fs::read(dir.join("mcv.lock")).unwrap();
+        let mut new = old.clone();
+        new.mods.push(LockedMod {
+            slug: "local".into(),
+            project_id: "".into(),
+            version_id: "".into(),
+            version_number: "".into(),
+            name: "local".into(),
+            filename: "missing.jar".into(),
+            sha1: "".into(),
+            url: "".into(),
+            fallback_urls: Vec::new(),
+            size: 0,
+            path: "mods".into(),
+            declared: false,
+            dependencies: Vec::new(),
+            side: "both".into(),
+            client_env: None,
+            server_env: None,
+        });
+        let plan = ModSync::plan_sync(dir, &new, SideFilter::All).unwrap();
+        assert!(plan.to_download.is_empty() && plan.to_delete.is_empty());
+        assert!(!plan.unrepairable.is_empty());
+        let dl = Downloader::new(&Config::default());
+        assert!(apply_upgrade(&dl, dir, &old, &plan).await.is_err());
+        assert_eq!(std::fs::read(dir.join("mcv.lock")).unwrap(), original);
+        assert!(!dir.join("mcv.lock.bak").exists());
+        assert_eq!(
+            std::fs::read(dir.join("mods/declared.jar")).unwrap(),
+            b"old mod"
+        );
+    }
 }

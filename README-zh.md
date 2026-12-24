@@ -23,16 +23,30 @@ mcv init --mc 1.21.1 --loader fabric
 mcv add sodium
 mcv lock
 mcv sync
-mcv run
 ```
 
 也可以进入一个新的实例目录，执行 `mcv install path/to/pack.mrpack` 导入 Modrinth 整合包，或指定 CurseForge 的 `.zip` 文件。
 
-- 管理 Minecraft 版本、Java 运行环境、登录账号以及共享下载缓存。
+- 管理 Minecraft 版本、Java 运行环境、已保存的账号信息以及共享下载缓存。
 - 搜索模组、解析依赖、将精确版本写入 `mcv.lock`，并校验安装文件。
 - 检查模组依赖、导出实例与备份存档。
 
-客户端运行时支持原版、Fabric 和 NeoForge，暂不支持 Forge 和 Quilt 客户端启动。
+无需登录或启动游戏，即可下载客户端运行时及资源：
+
+```sh
+mcv install 1.20.1 --loader quilt --loader-version 0.28.1 --assets
+```
+
+客户端运行时安装支持原版、Fabric、Forge、Quilt 和 NeoForge 的兼容版本。在 mcv 自有应用获得 Minecraft 认证接口授权并完成正版资格验证流程前，账号登录和客户端游戏启动（包括离线模式）暂不可用。程序不内置其他应用的 Client ID；填写 `microsoft-client-id` 或修改本地账号记录并不等于获得授权。
+
+从明确指定的新整合包文件升级原有实例：
+
+```sh
+mcv update --target modpack --from updated.mrpack --check
+mcv update --target modpack --from updated.mrpack
+```
+
+升级前检查原整合包管理的文件，遇到用户修改冲突时拒绝覆盖，并保留存档及非托管文件。
 
 ## 通过 mcvx 管理服务器
 
@@ -72,7 +86,7 @@ mcvx init --mc 1.21.1 --loader none
 - **Modrinth：** 官方元数据与整合包声明的下载地址。
 - **CurseForge：** 默认选择 `auto`。用户配置授权 API Key 时走官方源，否则选择 MCIM。
 - **MCIM：** 集成已实现，但在完成其要求的[启动器登记](https://www.mcimirror.top/guide/rules/register)之前禁止发起实际请求。因此当前版本尚不能免 Key 下载 CurseForge 整合包。
-- **Minecraft 加载器：** BMCLAPI 和 MC 光速镜像源只用于具有可信上游校验和的精确 Forge/NeoForge 安装器。没有可信校验和时使用官方源，不对其它下载地址无条件重写。
+- **镜像源：** BMCLAPI 和 MC 光速镜像源可用于具有独立可信上游校验和的精确 Forge/NeoForge 安装器以及部分可再分发 Maven 依赖。官方地址始终保留为回退源；游戏本体、资源、未签名元数据及未经验证的依赖仍从官方源获取。
 
 ```sh
 mcv config set curseforge-source official

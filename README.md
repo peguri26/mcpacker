@@ -23,16 +23,30 @@ mcv init --mc 1.21.1 --loader fabric
 mcv add sodium
 mcv lock
 mcv sync
-mcv run
 ```
 
 Or import a local Modrinth or CurseForge modpack with `mcv install path/to/pack.mrpack` (or `.zip`). Run it from a new instance directory.
 
-- Manage Minecraft versions, Java runtimes, account sign-in, and shared download caches.
+- Manage Minecraft versions, Java runtimes, saved account information, and shared download caches.
 - Search mods, resolve dependencies, pin exact versions in `mcv.lock`, and verify installed files.
 - Inspect dependency conflicts, export instances, and back up saves.
 
-Client runtime support: vanilla, Fabric and NeoForge. Forge and Quilt client launching is not implemented.
+Prepare a client runtime, including assets, without signing in or starting Minecraft:
+
+```sh
+mcv install 1.20.1 --loader quilt --loader-version 0.28.1 --assets
+```
+
+Client runtime preparation supports vanilla, Fabric, Forge, Quilt and NeoForge for compatible loader versions. Minecraft account login and client game launch (including offline mode) are disabled until mcv has its own approved authentication application and a verified entitlement flow. No third-party client ID is embedded. Set `microsoft-client-id` only for an authorized application; entering an ID or editing a local account record does not grant access.
+
+Upgrade an imported pack by choosing its updated archive explicitly:
+
+```sh
+mcv update --target modpack --from updated.mrpack --check
+mcv update --target modpack --from updated.mrpack
+```
+
+The upgrade checks ownership of existing pack files, reports conflicts with user changes, and preserves world saves and unmanaged files.
 
 ## Dedicated servers
 
@@ -72,7 +86,7 @@ Both tools share configuration in `~/.mcv/config.toml`.
 - **Modrinth:** official metadata and manifest download URLs.
 - **CurseForge:** `auto` chooses the official source when an authorized `CURSEFORGE_API_KEY` is set, or an explicit key is configured via `mcv config`. Otherwise it selects MCIM.
 - **MCIM:** the implementation is present, but live requests are disabled until required [launcher registration](https://www.mcimirror.top/guide/rules/register) is complete. A no-key CurseForge download is not available in this build. The official source requires your own authorized key.
-- **Minecraft loaders:** BMCLAPI and MC Lightspeed can serve exact Forge/NeoForge installer artifacts only when a trusted upstream checksum is available. Otherwise the installer uses the official source. Other artifact downloads are not indiscriminately rewritten to mirrors.
+- **Mirrors:** BMCLAPI and MC Lightspeed may serve exact Forge/NeoForge installers and selected redistributable Maven libraries when an independently trusted upstream checksum is available. The original official URL remains the fallback. Minecraft game files, assets, unsigned metadata, and unverified libraries remain on official sources.
 
 ```sh
 mcv config set curseforge-source official

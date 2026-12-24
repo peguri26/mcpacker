@@ -132,35 +132,3 @@ pub fn prefix(s: &str, n: usize) -> &str {
 pub fn is_hex_hash(s: &str, min_len: usize) -> bool {
     s.len() >= min_len && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
-
-/// A player UUID derived from the name, exactly as Java's `UUID.nameUUIDFromBytes` does it.
-///
-/// Vanilla uses this for offline accounts (`"OfflinePlayer:" + name`), so a stable value is
-/// what lets an offline player keep their inventory and position between launches. Minting a
-/// random UUID each time files the world's `playerdata` under a new name on every start.
-pub fn offline_uuid(name: &str) -> String {
-    use md5::{Digest as _, Md5};
-
-    let mut hasher = Md5::new();
-    hasher.update(format!("OfflinePlayer:{name}").as_bytes());
-    let mut bytes: [u8; 16] = hasher.finalize().into();
-    bytes[6] = (bytes[6] & 0x0f) | 0x30; // version 3: name-based (MD5)
-    bytes[8] = (bytes[8] & 0x3f) | 0x80; // IETF variant
-    hex(&bytes)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn offline_uuid_matches_javas_name_uuid_from_bytes() {
-        // uuid.nameUUIDFromBytes("OfflinePlayer:Steve".getBytes(UTF_8))
-        assert_eq!(offline_uuid("Steve"), "5627dd98e6be3c21b8a8e92344183641");
-        assert_eq!(offline_uuid("Tester"), "f3d28cb072253cb1baeb2dadd2be89ae");
-        assert_eq!(offline_uuid("Tester"), offline_uuid("Tester"));
-        assert_ne!(offline_uuid("Tester"), offline_uuid("Steve"));
-        // Version 3 (name-based)
-        assert_eq!(&offline_uuid("Steve")[12..13], "3");
-    }
-}

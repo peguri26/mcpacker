@@ -11,6 +11,9 @@ pub struct Config {
     pub log_level: String,
     #[serde(default)]
     pub curseforge_key: String,
+    /// Own Microsoft Entra Application (client) ID for the public launcher.
+    #[serde(default)]
+    pub microsoft_client_id: String,
     #[serde(default = "default_source")]
     pub curseforge_source: String,
     #[serde(default = "default_mirror")]
@@ -45,6 +48,7 @@ impl Default for Config {
         Config {
             log_level: default_log_level(),
             curseforge_key: String::new(),
+            microsoft_client_id: String::new(),
             curseforge_source: default_source(),
             mirror: default_mirror(),
             proxy: Vec::new(),
@@ -54,7 +58,45 @@ impl Default for Config {
     }
 }
 
+/// Azure/Entra public application IDs use hyphenated UUIDs, not Xbox Title IDs.
+/// Empty means no application is configured; a syntactically valid ID does not prove approval.
+pub fn parse_microsoft_client_id(value: &str) -> Result<Option<String>> {
+    let value = value.trim();
+    if value.is_empty() {
+        return Ok(None);
+    }
+    let id = uuid::Uuid::parse_str(value).map_err(|_| {
+        anyhow::anyhow!("Microsoft client ID must be your own Entra application UUID")
+    })?;
+    let canonical = id.to_string();
+    if id.is_nil() || !canonical.eq_ignore_ascii_case(value) {
+        bail!("Microsoft client ID must be your own non-nil Entra application UUID");
+    }
+    Ok(Some(canonical))
+}
+
 impl Config {
+    /// An explicitly supplied environment variable takes precedence, including an empty value.
+    /// Reject invalid values without echoing the input or falling back to another app.
+    pub fn effective_microsoft_client_id(&self) -> Result<Option<String>> {
+        self.microsoft_client_id_with_env(std::env::var("MCV_MICROSOFT_CLIENT_ID"))
+    }
+
+    fn microsoft_client_id_with_env(
+        &self,
+        value: std::result::Result<String, std::env::VarError>,
+    ) -> Result<Option<String>> {
+        match value {
+            Ok(value) => parse_microsoft_client_id(&value),
+            Err(std::env::VarError::NotPresent) => {
+                parse_microsoft_client_id(&self.microsoft_client_id)
+            }
+            Err(std::env::VarError::NotUnicode(_)) => {
+                bail!("MCV_MICROSOFT_CLIENT_ID must contain a valid Entra application UUID")
+            }
+        }
+    }
+
     pub fn load() -> Result<Self> {
         let path = paths::config_file();
         if !path.exists() {
@@ -96,6 +138,14 @@ impl Config {
                 } else {
                     "<set>".to_string()
                 }
+            }
+            "microsoft-client-id" => {
+                let id = parse_microsoft_client_id(value)?.unwrap_or_default();
+                let old = parse_microsoft_client_id(&self.microsoft_client_id)
+                    .map(Option::unwrap_or_default)
+                    .unwrap_or_else(|_| "<invalid>".to_owned());
+                self.microsoft_client_id = id;
+                old
             }
             "curseforge-source" => {
                 if !matches!(value, "auto" | "official" | "mcim") {
@@ -141,7 +191,7 @@ impl Config {
                 std::mem::replace(&mut self.log_level, value.to_ascii_lowercase())
             }
             _ => bail!(
-                "unknown config key: {key} (valid keys: curseforge-key / curseforge-source / mirror / proxy / proxy-url / concurrency / log-level)"
+                "unknown config key: {key} (valid keys: curseforge-key / microsoft-client-id / curseforge-source / mirror / proxy / proxy-url / concurrency / log-level)"
             ),
         };
         self.save()?;
@@ -157,6 +207,9 @@ impl Config {
                     "<set>".to_owned()
                 }
             }
+            "microsoft-client-id" => {
+                parse_microsoft_client_id(&self.microsoft_client_id)?.unwrap_or_default()
+            }
             "curseforge-source" => self.curseforge_source.clone(),
             "mirror" => self.mirror.clone(),
             "proxy" => self.proxy.join(","),
@@ -164,9 +217,80 @@ impl Config {
             "log-level" => self.log_level.clone(),
             "concurrency" => self.concurrency.to_string(),
             _ => bail!(
-                "unknown config key: {key} (valid keys: curseforge-key / curseforge-source / mirror / proxy / proxy-url / concurrency / log-level)"
+                "unknown config key: {key} (valid keys: curseforge-key / microsoft-client-id / curseforge-source / mirror / proxy / proxy-url / concurrency / log-level)"
             ),
         };
         Ok(v)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_config_has_no_microsoft_application() {
+        let config: Config = toml::from_str("concurrency = 4").unwrap();
+        assert!(config.microsoft_client_id.is_empty());
+    }
+
+    #[test]
+    fn application_id_validation_never_uses_a_title_id() {
+        const UUID: &str = "12345678-1234-4234-8234-123456789abc";
+        assert_eq!(
+            parse_microsoft_client_id(UUID).unwrap().as_deref(),
+            Some(UUID)
+        );
+        assert_eq!(
+            parse_microsoft_client_id(&UUID.to_ascii_uppercase())
+                .unwrap()
+                .as_deref(),
+            Some(UUID)
+        );
+        assert_eq!(parse_microsoft_client_id("").unwrap(), None);
+        for invalid in [
+            "0123456789abcdef",
+            "00000000-0000-0000-0000-000000000000",
+            "not-a-client-id",
+            "12345678123442348234123456789abc",
+        ] {
+            let error = parse_microsoft_client_id(invalid).unwrap_err().to_string();
+            assert!(!error.contains(invalid));
+        }
+    }
+
+    #[test]
+    fn environment_id_overrides_config_and_never_falls_back_on_invalid_input() {
+        const CONFIG_ID: &str = "12345678-1234-4234-8234-123456789abc";
+        const ENV_ID: &str = "12345678-1234-4234-8234-123456789abd";
+        let config = Config {
+            microsoft_client_id: CONFIG_ID.to_owned(),
+            ..Config::default()
+        };
+        assert_eq!(
+            config
+                .microsoft_client_id_with_env(Err(std::env::VarError::NotPresent))
+                .unwrap()
+                .as_deref(),
+            Some(CONFIG_ID)
+        );
+        assert_eq!(
+            config
+                .microsoft_client_id_with_env(Ok(ENV_ID.to_owned()))
+                .unwrap()
+                .as_deref(),
+            Some(ENV_ID)
+        );
+        assert_eq!(
+            config
+                .microsoft_client_id_with_env(Ok(String::new()))
+                .unwrap(),
+            None
+        );
+        assert!(
+            config
+                .microsoft_client_id_with_env(Ok("not-an-app-id".to_owned()))
+                .is_err()
+        );
     }
 }

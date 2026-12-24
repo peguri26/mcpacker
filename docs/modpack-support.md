@@ -7,13 +7,15 @@
 | Modrinth `.mrpack` | Yes | Yes |
 | CurseForge `.zip` | Authorized source required | Authorized source required |
 
-| Loader | Client runtime | Server runtime |
+| Loader | Client runtime preparation | Server runtime |
 |---|---|---|
 | Vanilla | Yes | Yes |
 | Fabric | Yes | Yes |
 | NeoForge | Yes | Yes |
-| Forge | No | Yes |
-| Quilt | No | Yes |
+| Forge | Compatible versions | Yes |
+| Quilt | Compatible versions | Yes |
+
+Client runtime preparation is separate from game login and launch. Client game launch, including offline mode, is disabled until the application is approved and the entitlement flow verified.
 
 ## Modrinth
 
@@ -35,7 +37,16 @@ The default no-key MCIM path is **registration-gated**. Until registration is co
 - Staging and an output-directory lock prevent partial transfers and overlapping conversions from being mistaken for a complete installation.
 - Override contents that differ from a downloaded artifact are treated as local contents rather than overwritten by a later repair.
 
-The client and server retain the exact available registry IDs and installed SHA-1 in their lockfiles. A CurseForge transfer is reauthorized from its numeric project/file IDs and checksum; signed download URLs are not written into the lock. A Modrinth export refuses CurseForge entries rather than redistributing files or leaking URLs. Server installation additionally records the installed launch target. Existing managed instances are not overwritten by importing a new archive.
+The client and server retain the exact available registry IDs and installed SHA-1 in their lockfiles. A CurseForge transfer is reauthorized from its numeric project/file IDs and checksum; signed download URLs are not written into the lock. A Modrinth export refuses CurseForge entries rather than redistributing files or leaking URLs. Server installation additionally records the installed launch target. Existing managed instances are not overwritten by importing a new archive. A client import into an unmanaged directory refuses conflicting existing files before applying the pack. Identical pre-existing files are not rewritten or claimed as pack-owned. Import failures leave existing files unchanged.
+
+## Client modpack upgrades
+
+```sh
+mcv update --target modpack --from new-pack.mrpack --check
+mcv update --target modpack --from new-pack.mrpack
+```
+
+Choose an updated archive of the same declared pack and source. The pack name is not a cryptographic publisher identity; the caller is responsible for selecting the intended archive. New imports store the pack's managed file paths and checksums in `.mcv-pack-state.toml`, separate from the main lockfile. A subsequent upgrade can replace unchanged pack-owned files and remove obsolete owned mod/resource/shader artifacts. World saves, unmanaged local files and user-modified files are protected. Conflicting paths are reported before replacement. Instances imported before the receipt existed are treated conservatively where ownership cannot be determined. Back up the instance before upgrading. Normal operation failures roll back completed changes; interruption or power loss is not guaranteed to be atomic. If an interrupted transaction leaves an `.mcv-upgrade-*` directory, keep its recovery manifest and backups, and recover affected files before attempting another upgrade.
 
 ## Server installation
 

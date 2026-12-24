@@ -11,10 +11,13 @@ use crate::net::download::Downloader;
 use crate::server_pack::models::{
     LoaderType, ModInfo, PackEntry, PackManifest, ServerContext, SideType,
 };
-use crate::server_pack::ops::{downloader, generator};
+
 use crate::server_pack::parsers::{curseforge, modrinth};
 use crate::server_pack::sources::CurseForgeSource;
-use crate::server_pack::utils::{OutputLock, safe_destination, validate_relative_path};
+use crate::server_pack::utils::{safe_destination, validate_relative_path};
+
+mod upgrade;
+pub use upgrade::upgrade_zip;
 
 const MODRINTH_API: &str = "https://api.modrinth.com/v2";
 
@@ -56,16 +59,8 @@ async fn build_plan(
             .unwrap_or("modpack")
             .into();
     }
-    if target == Target::Client {
-        if matches!(
-            manifest.context.loader_type,
-            LoaderType::Forge | LoaderType::Quilt
-        ) {
-            bail!("This loader is not supported by the client launcher (Fabric/NeoForge only)");
-        }
-        if manifest.source == "modrinth" {
-            manifest.context.override_dirs = vec!["overrides".into(), "client-overrides".into()];
-        }
+    if target == Target::Client && manifest.source == "modrinth" {
+        manifest.context.override_dirs = vec!["overrides".into(), "client-overrides".into()];
     }
     let sides = if manifest.source == "modrinth" {
         resolve_mrpack_sides(dl, &manifest.entries).await
@@ -208,7 +203,7 @@ pub async fn install_zip(dl: &Downloader, dir: &Path, zip_path: &Path) -> Result
     } else {
         Some(cfg.proxy_url.as_str())
     };
-    let _lock = OutputLock::acquire(dir)?;
+    let archive_hash = crate::util::sha256_file(zip_path)?;
     let plan = build_plan(
         dl,
         zip_path,
@@ -218,21 +213,8 @@ pub async fn install_zip(dl: &Downloader, dir: &Path, zip_path: &Path) -> Result
         CurseForgeSource::from_config(&cfg),
     )
     .await?;
-    plan.validate_output(dir)?;
-    crate::util::info(format!("modpack: {} {}", plan.name, plan.version));
-    let count = plan.mods.len();
-    crate::util::info(format!("downloading {count} files..."));
-    let receipts = downloader::download_all(
-        plan.mods.clone(),
-        dir.to_path_buf(),
-        dl.concurrency.max(1),
-        false,
-        proxy,
-    )
-    .await?;
-    plan.verify_downloads(dir)?;
-    generator::extract_overrides(zip_path, dir, &plan.context.override_dirs).await?;
-    plan.persist_instance(dir, &receipts)?;
+    upgrade::install_plan(dl, dir, zip_path, &archive_hash, &plan, proxy).await?;
+    crate::core::registry::track_instance(dir);
     crate::util::info("modpack installation complete.");
     Ok(())
 }
@@ -386,7 +368,11 @@ fn matches_declared_hashes(entry: &PackEntry, dest: &Path, actual_sha1: &str) ->
 
 impl PackPlan {
     pub fn validate_output(&self, dir: &Path) -> Result<()> {
-        for path in [instance_file(dir), lock_file(dir)] {
+        for path in [
+            instance_file(dir),
+            lock_file(dir),
+            dir.join(upgrade::STATE_FILE),
+        ] {
             match std::fs::symlink_metadata(&path) {
                 Ok(_) => bail!(
                     "Refusing to replace existing instance metadata: {}",
@@ -540,16 +526,32 @@ impl PackPlan {
     }
 
     pub fn persist_instance(&self, dir: &Path, receipts: &HashMap<PathBuf, String>) -> Result<()> {
+        self.persist_instance_owning(dir, receipts, &BTreeSet::new())
+    }
+
+    fn persist_instance_owning(
+        &self,
+        dir: &Path,
+        receipts: &HashMap<PathBuf, String>,
+        excluded: &BTreeSet<PathBuf>,
+    ) -> Result<()> {
         self.validate_output(dir)?;
         let (inst, lock) = self.instance_and_lock(dir, receipts)?;
+        let state = upgrade::PackState::capture(self, dir, excluded)?;
         let mut instance_temp = tempfile::NamedTempFile::new_in(dir)?;
         let mut lock_temp = tempfile::NamedTempFile::new_in(dir)?;
+        let mut state_temp = tempfile::NamedTempFile::new_in(dir)?;
         instance_temp.write_all(toml::to_string_pretty(&inst)?.as_bytes())?;
         lock_temp.write_all(toml::to_string_pretty(&lock)?.as_bytes())?;
+        state_temp.write_all(toml::to_string_pretty(&state)?.as_bytes())?;
         lock_temp.persist_noclobber(lock_file(dir))?;
         if let Err(error) = instance_temp.persist_noclobber(instance_file(dir)) {
-            // Only remove the lock created by us under the output-directory mutex.
             let _ = std::fs::remove_file(lock_file(dir));
+            return Err(error.into());
+        }
+        if let Err(error) = state_temp.persist_noclobber(dir.join(upgrade::STATE_FILE)) {
+            let _ = std::fs::remove_file(lock_file(dir));
+            let _ = std::fs::remove_file(instance_file(dir));
             return Err(error.into());
         }
         crate::core::registry::track_instance(dir);

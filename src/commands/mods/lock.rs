@@ -169,10 +169,22 @@ pub async fn solve_and_write(
 pub async fn write_lock(
     dir: &Path,
     inst: &Instance,
-    mut lock: Lock,
+    lock: Lock,
     plan: &TargetPlan,
     target: &Target,
 ) -> Result<()> {
+    prepare_lock(dir, inst, lock, plan, target).await?.save(dir)
+}
+
+/// Prepare the resolution without publishing it. An operation that also changes the
+/// installed files must validate and apply its sync plan before replacing the old lock.
+pub(super) async fn prepare_lock(
+    dir: &Path,
+    inst: &Instance,
+    mut lock: Lock,
+    plan: &TargetPlan,
+    target: &Target,
+) -> Result<Lock> {
     // Entries nothing declares (local files, `--no-save` adds, modpack installs) exist only in the
     // lockfile, so a re-lock has to carry them over instead of rebuilding from mcv.toml alone.
     let carried = ModSync::unmanaged_entries(inst, &lock);
@@ -207,8 +219,8 @@ pub async fn write_lock(
     solve.routes = crate::mc::source::route_specs(dl.curseforge.route);
     lock.solve = Some(solve);
     lock.mods = mods;
-    lock.save(dir)?;
-    Ok(())
+    lock.validate(dir)?;
+    Ok(lock)
 }
 
 /// Print the plan: uv-style derivations for blockers, one line per change.
