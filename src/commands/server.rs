@@ -348,23 +348,9 @@ pub async fn deploy(
 
     let _ = Instance::load(&dir)?;
 
-    // Parse target: [user@]host[:path]. A purely numeric suffix is a port, not a path
-    // (`root@1.2.3.4:2222` must not create a remote directory literally named "2222").
-    let mut port = port;
-    let (ssh_host, remote_path) = match target.rsplit_once(':') {
-        Some((h, p)) if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) => {
-            if port.is_none() {
-                port = p.parse::<u16>().ok();
-            }
-            let rp = remote_dir.unwrap_or_else(|| "~/mc-server".to_string());
-            (h.to_string(), rp)
-        }
-        Some((h, p)) => (h.to_string(), p.to_string()),
-        None => {
-            let rp = remote_dir.unwrap_or_else(|| "~/mc-server".to_string());
-            (target, rp)
-        }
-    };
+    let (ssh_host, scp_host, remote_path, port) =
+        parse_deployment_target(&target, remote_dir.as_deref(), port)?;
+    let (quoted, scp_path) = deployment_paths(&remote_path)?;
 
     crate::util::info(format!(
         "deploying instance to remote host '{ssh_host}' (path: {remote_path}{})...",
@@ -372,12 +358,15 @@ pub async fn deploy(
     ));
 
     // 1. Pack local bundle to temporary tar.gz
-    let tmp_bundle =
-        std::env::temp_dir().join(format!("mcv-deploy-{}.tar.gz", crate::util::uuid_v4()));
+    let staging = tempfile::tempdir()?;
+    let bundle_name = format!(".mcv-deploy-{}.tar.gz", crate::util::uuid_v4());
+    let tmp_bundle = staging.path().join(&bundle_name);
     pack_tar_gz(&dir, &tmp_bundle)?;
 
     // 2. Build ssh/scp command args
-    let mut scp_args = Vec::new();
+    // Force the modern SFTP transport. Legacy SCP invokes a remote shell and
+    // does not preserve a literal path with whitespace or shell punctuation.
+    let mut scp_args = vec!["-s".to_owned()];
     let mut ssh_args = Vec::new();
 
     // Non-interactive deploy: accept a previously unseen host key instead of blocking on
@@ -404,22 +393,27 @@ pub async fn deploy(
     }
 
     // 3. Ensure remote directory exists
-    let mkdir_cmd = format!("mkdir -p {}", shell_quote(&remote_path));
+    let mkdir_cmd = format!("mkdir -p {quoted}");
     let mut ssh_mkdir = std::process::Command::new("ssh");
     ssh_mkdir.env_remove("CURSEFORGE_API_KEY");
-    ssh_mkdir.args(&ssh_args).arg(&ssh_host).arg(&mkdir_cmd);
+    ssh_mkdir
+        .args(&ssh_args)
+        .arg("--")
+        .arg(&ssh_host)
+        .arg(&mkdir_cmd);
     let st = ssh_mkdir.status().context("failed to execute ssh mkdir")?;
     if !st.success() {
         bail!("failed to create remote directory '{remote_path}' via ssh");
     }
 
     // 4. Upload bundle via scp
-    let remote_bundle_dest = format!("{ssh_host}:{remote_path}/.mcv-deploy.tar.gz");
+    let remote_bundle_dest = format!("{scp_host}:{scp_path}/{bundle_name}");
     let mut scp_cmd = std::process::Command::new("scp");
     scp_cmd.env_remove("CURSEFORGE_API_KEY");
     scp_cmd
         .args(&scp_args)
-        .arg(tmp_bundle.to_string_lossy().to_string())
+        .arg("--")
+        .arg(&tmp_bundle)
         .arg(&remote_bundle_dest);
     crate::util::info("uploading configuration bundle via scp...");
     let scp_st = scp_cmd.status().context("failed to execute scp")?;
@@ -428,15 +422,15 @@ pub async fn deploy(
     }
 
     // 5. Unpack on remote host
-    let unpack_cmd = format!(
-        "tar -xzf {} -C {} && rm -f {}",
-        shell_quote(&format!("{remote_path}/.mcv-deploy.tar.gz")),
-        shell_quote(&remote_path),
-        shell_quote(&format!("{remote_path}/.mcv-deploy.tar.gz"))
-    );
+    let remote_bundle = format!("{quoted}/{bundle_name}");
+    let unpack_cmd = format!("tar -xzf {remote_bundle} -C {quoted} && rm -f {remote_bundle}");
     let mut ssh_unpack = std::process::Command::new("ssh");
     ssh_unpack.env_remove("CURSEFORGE_API_KEY");
-    ssh_unpack.args(&ssh_args).arg(&ssh_host).arg(&unpack_cmd);
+    ssh_unpack
+        .args(&ssh_args)
+        .arg("--")
+        .arg(&ssh_host)
+        .arg(&unpack_cmd);
     crate::util::info("unpacking configuration bundle on remote host...");
     let st_unpack = ssh_unpack
         .status()
@@ -445,54 +439,190 @@ pub async fn deploy(
         bail!("failed to unpack configuration on remote host");
     }
 
-    // Clean up local temporary file
-    let _ = std::fs::remove_file(&tmp_bundle);
-
     crate::util::info(format!(
         "deployment complete! Server configuration is ready at {ssh_host}:{remote_path}"
     ));
 
-    let quoted = shell_quote(&remote_path);
     // 6. Optional: start the server on the remote host
     if run_remote {
         crate::util::info("launching server on remote host...");
         // Detached: the server is a long-running process, so it must not hold the ssh
         // session (and the caller's terminal) open. Log and pid files let the user
-        // follow it and stop it later.
+        // follow process startup; a live PID does not prove Minecraft is ready.
         // Quote for the remote shell instead of assuming the path has no apostrophe, and
         // confirm the pid is alive rather than trusting the subshell to have succeeded.
-        let quoted = shell_quote(&remote_path);
         let acceptance = if agree_eula { " --agree-eula" } else { "" };
         let remote_run_cmd = format!(
-            "cd {quoted} && mcvx init{acceptance} && (setsid nohup mcvx run --memory {memory} > server.log 2>&1 < /dev/null & echo $! > server.pid) && sleep 2 && \
+            "cd {quoted} && mcvx init{acceptance} && (nohup mcvx run --memory {memory} > server.log 2>&1 < /dev/null & echo $! > server.pid) && sleep 2 && \
              if kill -0 \"$(cat server.pid)\" 2>/dev/null; then echo launched; else echo 'remote: server exited immediately'; tail -20 server.log; exit 1; fi"
         );
         let mut ssh_run = std::process::Command::new("ssh");
         ssh_run.env_remove("CURSEFORGE_API_KEY");
-        ssh_run.args(&ssh_args).arg(&ssh_host).arg(&remote_run_cmd);
+        ssh_run
+            .args(&ssh_args)
+            .arg("--")
+            .arg(&ssh_host)
+            .arg(&remote_run_cmd);
         let status = ssh_run
             .status()
             .context("failed to start server on remote host")?;
         if !status.success() {
-            crate::util::warn(format!(
-                "remote init/launch returned a non-zero status ({status}); the server may not have started"
-            ));
-        } else {
-            crate::util::info("server launched in the background on the remote host.");
-            crate::util::info(format!(
-                "follow the log:  ssh {ssh_host} \"tail -f {remote_path}/server.log\""
-            ));
-            crate::util::info(format!(
-                "stop the server: ssh {ssh_host} \"kill $(cat {remote_path}/server.pid)\""
-            ));
+            bail!(
+                "remote init/launch failed ({status}); configuration was transferred but the server did not start"
+            );
         }
+        crate::util::info("remote server process is running; check the log for readiness.");
+        crate::util::info(format!(
+            "follow the log: {}",
+            deployment_command(
+                &ssh_args,
+                &ssh_host,
+                &format!("tail -f {quoted}/server.log")
+            )
+        ));
     } else {
         crate::util::info(format!(
-            "to start the server on remote host, run:\n  ssh {ssh_host} \"cd {quoted} && mcvx init --agree-eula && mcvx run\""
+            "to initialize and run the remote server, accept its EULA first, then run:\n  {}",
+            deployment_command(
+                &ssh_args,
+                &ssh_host,
+                &format!("cd {quoted} && mcvx init && mcvx run")
+            )
         ));
     }
 
     Ok(())
+}
+
+/// SSH expects an IPv6 literal without brackets; SCP needs brackets to
+/// distinguish the address colons from its path separator.
+fn parse_deployment_target(
+    target: &str,
+    remote_dir: Option<&str>,
+    mut port: Option<u16>,
+) -> Result<(String, String, String, Option<u16>)> {
+    let bracket = target
+        .find('[')
+        .filter(|&open| target.find(':').is_none_or(|colon| open < colon));
+    let (ssh_host, scp_host, suffix) = if let Some(open) = bracket {
+        let prefix = &target[..open];
+        if !prefix.is_empty() && !prefix.ends_with('@') {
+            bail!("invalid bracketed SSH destination");
+        }
+        let (address, tail) = target[open + 1..]
+            .split_once(']')
+            .context("missing closing bracket in IPv6 destination")?;
+        let ip: std::net::Ipv6Addr = address.parse().context("invalid IPv6 destination")?;
+        let suffix = if tail.is_empty() {
+            None
+        } else {
+            Some(
+                tail.strip_prefix(':')
+                    .context("invalid bracketed SSH destination suffix")?,
+            )
+        };
+        (format!("{prefix}{ip}"), format!("{prefix}[{ip}]"), suffix)
+    } else {
+        let (host, suffix) = match target.split_once(':') {
+            Some((host, suffix)) => (host, Some(suffix)),
+            None => (target, None),
+        };
+        if host.contains(['[', ']']) {
+            bail!("unmatched bracket in SSH destination");
+        }
+        (host.to_owned(), host.to_owned(), suffix)
+    };
+    // OpenSSH local configuration may interpolate host/user tokens into shell
+    // commands. Restrict both components before passing them to SSH or SCP.
+    let safe_component = |value: &str| {
+        !value.is_empty()
+            && !value.starts_with('-')
+            && value
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    };
+    let (user, host) = match ssh_host.split_once('@') {
+        Some((user, host)) => (Some(user), host),
+        None => (None, ssh_host.as_str()),
+    };
+    if user.is_some_and(|name| !safe_component(name))
+        || if bracket.is_some() {
+            host.parse::<std::net::Ipv6Addr>().is_err()
+        } else {
+            !safe_component(host)
+        }
+    {
+        bail!("invalid SSH destination");
+    }
+    let mut directory = remote_dir.map(str::to_owned);
+    if let Some(suffix) = suffix {
+        if suffix.is_empty() || suffix.contains(':') {
+            bail!(
+                "ambiguous SSH destination; bracket IPv6 addresses and specify colon-containing paths with --remote-dir"
+            );
+        }
+        if suffix.bytes().all(|b| b.is_ascii_digit()) {
+            let requested: u16 = suffix.parse().context("invalid SSH port")?;
+            if requested == 0 || port.is_some_and(|p| p != requested) {
+                bail!("invalid or conflicting SSH port");
+            }
+            port = Some(requested);
+        } else {
+            if directory.as_deref().is_some_and(|dir| dir != suffix) {
+                bail!("conflicting remote directories");
+            }
+            directory = Some(suffix.to_owned());
+        }
+    }
+    if port == Some(0) {
+        bail!("invalid SSH port");
+    }
+    Ok((
+        ssh_host,
+        scp_host,
+        directory.unwrap_or_else(|| "~/mc-server".into()),
+        port,
+    ))
+}
+
+/// Shell and SFTP paths must agree. Tilde in a quoted shell word is literal,
+/// whereas SFTP resolves relative paths against the user's remote home.
+fn deployment_paths(path: &str) -> Result<(String, String)> {
+    if path.is_empty() || path.starts_with('-') || path.chars().any(char::is_control) {
+        bail!("invalid remote directory");
+    }
+    if path == "~" || path == "~/" || path == "." || path == "./" {
+        return Ok(("\"$HOME\"".into(), ".".into()));
+    }
+    if path.starts_with('/') {
+        return Ok((shell_quote(path), path.into()));
+    }
+    let relative = if let Some(rest) = path.strip_prefix("~/") {
+        rest
+    } else if path.starts_with('~') {
+        bail!("only the current user's home directory (~ or ~/) is supported");
+    } else {
+        path.strip_prefix("./").unwrap_or(path)
+    };
+    if relative
+        .split('/')
+        .any(|part| part.is_empty() || matches!(part, "." | ".."))
+    {
+        bail!("invalid home-relative remote directory");
+    }
+    // Force a relative SFTP path even for a literal leading tilde such as ~/~tmp.
+    Ok((
+        format!("\"$HOME\"/{}", shell_quote(relative)),
+        format!("./{relative}"),
+    ))
+}
+
+fn deployment_command(args: &[String], host: &str, script: &str) -> String {
+    std::iter::once("ssh".to_owned())
+        .chain(args.iter().map(|arg| shell_quote(arg)))
+        .chain(["--".into(), shell_quote(host), shell_quote(script)])
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 fn collect_archive_files(
