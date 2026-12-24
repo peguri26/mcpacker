@@ -1,19 +1,31 @@
 # Repository Guidelines
 
-## Structure
+## Architecture
 
-`mcv-cli` is one Rust package with two executable entry points: `mcv` for local clients and `mcvx` for dedicated servers. Keep command entry points thin and share instance specifications, lockfiles, registry source policy, artifact verification and pack parsing. Dedicated-server installer and startup generation live under `src/server_pack/`. See `docs/architecture.md` and `CONTEXT.md`.
+`mcv-cli` is one Rust package that installs `mcv` (local Minecraft instances) and `mcvx` (dedicated servers). Both support macOS and Linux. Keep the binary entry points thin.
 
-## Build, test and review
+- `src/commands/`: command orchestration, including the server lifecycle.
+- `src/core/`: instance declarations, lockfiles, registry and global configuration.
+- `src/mc/`: Minecraft versions, client loaders, mod resolution, pack planning and synchronization.
+- `src/net/`: source policy, artifact transfer and integrity checks.
+- `src/server_pack/`: shared pack parsers, server installers and recorded launch targets.
 
-Use the pinned Rust toolchain and Cargo lockfile.
+Share parsing, verification and source policy rather than duplicating them between the two commands. Preserve exact pinned versions, pack paths, side requirements and the distinction between a Minecraft version and a loader profile. See [docs/architecture.md](docs/architecture.md).
 
-- `cargo fmt --all -- --check`
-- `cargo clippy --locked --all-targets --all-features -- -D warnings`
-- `cargo test --locked --all-targets`
-- `cargo build --locked --bins`
-- `cargo install --locked --path .`
+## Development
 
-Keep tests colocated with the behavior they cover. Test parser, validation, download, lock and installer changes with deterministic fixtures. For runtime verification, use isolated temporary instances and never actual user instances, credentials or accounts. Do not issue live MCIM requests until registration is complete.
+Use the Rust toolchain pinned in `rust-toolchain.toml` and retain `Cargo.lock`.
 
-Prefer focused modules, explicit types and standard Rust formatting. Keep the two language READMEs and command references synchronized with actual interfaces. Preserve historical release notes and use concise conventional commits. Review each change and record exact verification commands before landing it.
+```sh
+cargo fmt --all -- --check
+cargo clippy --locked --all-targets --all-features -- -D warnings
+cargo test --locked --all-targets
+cargo build --locked --bins
+cargo package --locked
+```
+
+Install into an isolated directory when testing packaging; one installation must provide both commands. Keep tests beside their implementation, use deterministic fixtures for failures and boundary cases, and run relevant end-to-end tests on supported platforms. Never test against users' actual instances, worlds, credentials or accounts without permission. Do not send live MCIM requests until required registration is complete. Only use authorized sources and independently trusted artifact checksums.
+
+## Changes
+
+Keep each change focused, follow surrounding module conventions, and add regression tests for repaired behavior. Use concise conventional commit subjects, have changes independently reviewed, and report the actual verification results before committing. Do not claim unsupported or untested functionality. Keep both READMEs and the command reference consistent with shipped behavior; preserve historical release notes.

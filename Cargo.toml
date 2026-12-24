@@ -2,7 +2,8 @@
 name = "mcv-cli"
 version = "0.1.0"
 edition = "2024"
-authors = ["ltpenguin <littlepenguinzq@gmail.com>"]
+authors = ["peguri26 <ltpeguri26@gmail.com>"]
+repository = "https://github.com/peguri26/mcv"
 description = "Minecraft client and dedicated-server manager"
 readme = "README.md"
 keywords = ["minecraft", "modpack", "launcher", "server", "cli"]
