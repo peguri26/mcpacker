@@ -1,144 +1,47 @@
-# Modpack Support
+# Modpack support
 
-## Supported Input Formats
+`mcv install` imports a local game instance; `mcvx install` prepares a dedicated server. Both read the same manifest and preserve pinned versions rather than resolving newer releases.
 
-McPacker currently accepts exactly two input types:
+| Pack format | Client | Server |
+|---|---|---|
+| Modrinth `.mrpack` | Yes | Yes |
+| CurseForge `.zip` | Authorized source required | Authorized source required |
 
-- Modrinth packs: `.mrpack`
-- CurseForge packs: `.zip`
+| Loader | Client runtime | Server runtime |
+|---|---|---|
+| Vanilla | Yes | Yes |
+| Fabric | Yes | Yes |
+| NeoForge | Yes | Yes |
+| Forge | No | Yes |
+| Quilt | No | Yes |
 
-Any other file extension is rejected at CLI validation time.
+## Modrinth
 
-## Supported Loader Families
+The index declares Minecraft and loader versions, file destination paths, hashes, download URLs and client/server requirements. Shared paths are preserved, including nested paths and non-JAR files. Registry project metadata supplies a side only when the manifest leaves it unspecified. Explicit required, optional and unsupported requirements remain authoritative for a pinned pack. The client excludes server-only files. The server excludes client-only files unless `--keep-client` is supplied.
 
-The current code supports these server loader families:
+The selected entries are downloaded with the manifest hashes. Both SHA-1 and SHA-512 are verified when declared. Shared `overrides/` is applied first, followed by `client-overrides/` or `server-overrides/` according to target.
 
-- Fabric
-- Quilt
-- Forge
-- NeoForge
+## CurseForge
 
-The loader type and version are extracted from the modpack metadata, then passed into the installer and startup-file generator.
+The ZIP manifest supplies the Minecraft version, primary loader, project/file IDs and override directory. Exact metadata is obtained using an authorized registry source. The optional `--filter-client` server flag refreshes/uses a cached keyword list to exclude likely client-only entries; this is heuristic and not an authoritative statement about compatibility. The server conversion omits CurseForge resource-pack ZIP entries; the client imports them into the appropriate directory.
 
-## Modrinth Support
+The default no-key MCIM path is **registration-gated**. Until registration is completed, select the official route with your own authorized CurseForge API key. Keys never ship with the program. Missing permissions, unavailable files or failed validation do not trigger unauthorized source switching.
 
-### Source of Truth
+## Files and integrity
 
-Modrinth support is based on `modrinth.index.json` inside the `.mrpack` archive.
+- An exact destination and hash are used where the source supplies them.
+- Alternate declared URLs may be tried for the same artifact.
+- Managed metadata and unsafe paths cannot be overwritten by manifest paths or archive overrides.
+- Staging and an output-directory lock prevent partial transfers and overlapping conversions from being mistaken for a complete installation.
+- Override contents that differ from a downloaded artifact are treated as local contents rather than overwritten by a later repair.
 
-### What Is Read
+The client and server retain the exact available registry IDs and installed SHA-1 in their lockfiles. A CurseForge transfer is reauthorized from its numeric project/file IDs and checksum; signed download URLs are not written into the lock. A Modrinth export refuses CurseForge entries rather than redistributing files or leaking URLs. Server installation additionally records the installed launch target. Existing managed instances are not overwritten by importing a new archive.
 
-McPacker reads:
+## Server installation
 
-- Minecraft version
-- loader dependency
-- file download URLs
-- per-file hashes
-- side environment flags
-
-### Current Behavior
-
-- Chooses `sha512` when present, otherwise `sha1`.
-- Filters client-only mods by default.
-- Keeps client-only mods only when `--keep-client` is set.
-- Skips entries with no download URLs.
-
-### Side Handling
-
-Side detection comes from `env.client` and `env.server`.
-Files marked as unsupported on the server side are treated as client-only and removed unless `--keep-client` is enabled.
-
-## CurseForge Support
-
-### Source of Truth
-
-CurseForge support is based on `manifest.json` inside the `.zip` archive.
-
-### What Is Read
-
-McPacker reads:
-
-- Minecraft version
-- loader list from `minecraft.modLoaders`
-- file entries with `projectID`, `fileID`, and `required`
-
-### Current Behavior
-
-- Uses the primary loader when one is marked, otherwise the first loader entry.
-- Builds download URLs from CurseForge file IDs.
-- Does not receive package-provided per-mod hashes from the manifest, so normal CurseForge mod downloads do not have manifest-level hash verification.
-- Can apply client-only filtering only when `--filter-client` is enabled.
-
-### Client-Only Filtering
-
-CurseForge filtering is heuristic, not authoritative.
-It depends on:
-
-- the cached keyword list in `filter.rs`
-- best-effort metadata lookups that resolve real file names
-
-If metadata lookup fails for some files, McPacker keeps processing the pack and emits a warning that filtering may be incomplete.
-
-## Download Behavior Across Formats
-
-For both formats, the downloader:
-
-- writes mods into `mods/`
-- retries alternate URLs when available
-- sanitizes filenames before writing
-- skips resolved `.zip` artifacts that are resource packs
-
-If a file already exists and its hash matches the expected hash, it is reused.
-This reuse path mainly applies to Modrinth packs because they provide per-file hashes directly.
-
-## Overrides Support
-
-McPacker extracts files from the `overrides/` directory in the archive and writes them into the output directory.
-
-That means the current implementation expects override content to be stored under `overrides/`.
-It does not currently document or normalize alternate override directory names.
-
-## Generated Output
-
-A successful run produces:
-
-- downloaded mods
-- loader runtime files
-- `eula.txt`
-- startup scripts
-
-For Forge and NeoForge, the generated output may also include:
-
-- `installer.jar`
-- installer scripts
-- `installer.log`
-- `user_jvm_args.txt`
-
-## Known Limitations
-
-- Only `.mrpack` and CurseForge `.zip` files are supported.
-- CurseForge client-only filtering is best-effort and keyword-based.
-- CurseForge manifests do not provide the same per-file hash data that Modrinth packs provide.
-- Resource pack skipping depends on the resolved artifact name ending in `.zip`.
-- The current extractor only copies files under `overrides/`.
-
-## Recommended Usage
-
-### Modrinth
-
-Use the default flow unless you explicitly want to keep client-side mods:
-
-```bash
-mcpacker pack.mrpack
-mcpacker pack.mrpack --keep-client
+```sh
+mcvx install pack.mrpack --output server
+mcvx install pack.zip --curseforge-source official --filter-client
 ```
 
-### CurseForge
-
-Enable filtering if you want client-only heuristics:
-
-```bash
-mcpacker pack.zip --filter-client
-```
-
-If filtering matters for your server, watch for warnings about incomplete metadata resolution and review the resulting `mods/` directory before deployment.
+The second command requires a user-provided authorized key. Server files include `eula.txt`, startup scripts, lock and instance configuration, and the runtime launch description. Forge, NeoForge and Quilt installers may also emit installer logs and additional loader runtime files.

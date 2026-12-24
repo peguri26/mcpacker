@@ -1,23 +1,19 @@
 # Repository Guidelines
 
-## Project Structure & Module Organization
-`mcpacker` is a single Rust binary crate. `src/main.rs` owns CLI parsing and the top-level conversion flow. Keep core logic in focused modules: `src/ops/` handles downloading, installer execution, and script generation; `src/parsers/` handles Modrinth, CurseForge, and client-only filtering; `src/models/` defines shared types; `src/ui/` owns terminal output. Release notes live in `docs/releases/`. README changes should usually be mirrored in `README-zh.md`.
+## Structure
 
-## Build, Test, and Development Commands
-Use Cargo for all local work:
+`mcv-cli` is one Rust package with two executable entry points: `mcv` for local clients and `mcvx` for dedicated servers. Keep command entry points thin and share instance specifications, lockfiles, registry source policy, artifact verification and pack parsing. Dedicated-server installer and startup generation live under `src/server_pack/`. See `docs/architecture.md` and `CONTEXT.md`.
 
-- `cargo run -- <pack.mrpack>` runs the CLI against a local modpack.
-- `cargo build --release` builds the optimized binary.
-- `cargo test` runs the inline unit tests.
-- `cargo fmt` applies standard Rust formatting.
-- `cargo clippy --all-targets --all-features` catches lint issues before review.
-- `cargo install --path .` installs the current checkout locally.
+## Build, test and review
 
-## Coding Style & Naming Conventions
-This crate uses Rust 2024 and standard `rustfmt` defaults (4-space indentation). Follow existing naming: modules and functions in `snake_case`, types and enums in `PascalCase`, constants in `SCREAMING_SNAKE_CASE`. Prefer small, composable functions and explicit types over clever shortcuts. Avoid comments; if code needs explanation, rename or split it until the intent is obvious.
+Use the pinned Rust toolchain and Cargo lockfile.
 
-## Testing Guidelines
-Tests are colocated with the code they cover under `#[cfg(test)]`, not in a separate `tests/` tree. Add or update nearby unit tests for every parser, validation, hashing, or installer behavior change. Name tests as behavior statements such as `rejects_zero_parallel_downloads`. There is no numeric coverage gate today, but changed paths should keep `cargo test` green.
+- `cargo fmt --all -- --check`
+- `cargo clippy --locked --all-targets --all-features -- -D warnings`
+- `cargo test --locked --all-targets`
+- `cargo build --locked --bins`
+- `cargo install --locked --path .`
 
-## Commit & Pull Request Guidelines
-Recent history mixes styles, but contributors should use one-line conventional commits such as `fix(cli): reject zero parallel downloads` or `chore(release): bump version to 26.4.10`. Keep PRs small and focused. Include a short description, linked issue when available, exact verification commands run, and sample terminal output when CLI behavior changes. Update `README.md`, `README-zh.md`, and `docs/releases/` together when flags, output, or versioned behavior changes.
+Keep tests colocated with the behavior they cover. Test parser, validation, download, lock and installer changes with deterministic fixtures. For runtime verification, use isolated temporary instances and never actual user instances, credentials or accounts. Do not issue live MCIM requests until registration is complete.
+
+Prefer focused modules, explicit types and standard Rust formatting. Keep the two language READMEs and command references synchronized with actual interfaces. Preserve historical release notes and use concise conventional commits. Review each change and record exact verification commands before landing it.

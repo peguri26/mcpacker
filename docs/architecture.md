@@ -1,155 +1,41 @@
 # Architecture
 
-## Overview
+`mcv-cli` is a single Rust library and two thin executable entry points. Each executable performs a distinct user-facing task; data, source policy and verification are shared.
 
-McPacker is a single-binary Rust CLI that turns a client modpack into a runnable server directory.
-The main flow is:
+## Module layout
 
-1. Parse CLI arguments.
-2. Refresh the client-only keyword cache when the selected flow needs it.
-3. Parse the input pack into a `ServerContext` and a list of `ModInfo` records.
-4. Download server-side mods into `mods/`.
-5. Install the selected server loader.
-6. Extract pack overrides and generate startup files.
+| Path | Responsibility |
+|---|---|
+| `src/main.rs`, `src/bin/mcvx.rs` | Client and server entry points |
+| `src/cli.rs`, `src/commands/` | Client command dispatch and server lifecycle |
+| `src/core/` | Global configuration, instance specification, lockfile, caches |
+| `src/mc/` | Game/loader metadata, dependency resolution, modpack planning, synchronization |
+| `src/net/` | Artifact streaming, hash checks, redirects, downloading and source selection |
+| `src/server_pack/parsers/` | Modrinth and CurseForge archive formats and optional client filtering |
+| `src/server_pack/ops/` | Pack file download, override extraction, full dedicated-server loader installation |
+| `src/server_pack/launch.rs` | Installed server launch description and argument generation |
+| `src/auth.rs`, `src/java.rs`, `src/launch.rs` | Account and Java runtime management, client launch |
 
-The binary entry point lives in `src/main.rs` and orchestrates the whole pipeline.
+Detailed resolver and synchronization decisions live in [ADRs](adr/).
 
-## Core Data Types
+## Shared pack installation
 
-### `ServerContext`
+`mc::modpack` reads the input archive and plans the target side. It preserves exact file identities, paths, checksums, loader version and override ordering. It does not invoke the dependency resolver to replace pinned pack versions with newer versions.
 
-`ServerContext` carries the server-level information needed after parsing:
+Both frontends validate the output and lock it against concurrent installations, download selected files through the shared artifact pipeline, verify them, and apply ordered overrides. The client records an instance and lock. The server additionally installs the loader, writes scripts and saves the launch description. The shared instance/lock are written only after successful file installation. A missing launch description prevents managed server startup.
 
-- Minecraft version
-- loader type
-- loader version
+## Runtime and loader support
 
-It is produced by the parser layer and consumed by the installer and generator layers.
+Client launch uses Minecraft's version inheritance and the client installer modules. Dedicated servers use the full loader installer, including its verified upstream checksum where available. Vanilla manifests are shared, but the server does not download client libraries or assets.
 
-### `ModInfo`
+The server's `.mcvx-launch.toml` records an installed JAR or exact platform-specific loader argument files. Both `mcvx run` and start scripts use that description, so the presence of a vanilla `server.jar` cannot override an installed Forge, NeoForge or Quilt launcher.
 
-`ModInfo` represents one downloadable item:
+## Sources and trust
 
-- display name
-- target file name
-- candidate download URLs
-- hash value and hash algorithm
-- side classification
-- required flag
+- `core::config` stores user choices for source, proxy and concurrency.
+- `net::artifact` checks URLs and each redirect, streams to staging paths and validates hashes before publication.
+- Credentialed CurseForge transfers require the exact registry file identity and an authorized source. Generic downloads do not attach the CurseForge key.
+- MCIM access is disabled until required registration is complete. The code explicitly distinguishes this state from an operational source.
+- The loader mirror policy only rewrites exact Forge/NeoForge installer paths backed by a trusted checksum. The official path remains the fallback for eligible artifacts.
 
-Parsers build `ModInfo` values, and the downloader consumes them.
-
-## Module Layout
-
-### `src/main.rs`
-
-Defines the CLI surface with `clap`, validates input, chooses the parser by file extension, and runs the pipeline.
-
-### `src/parsers/`
-
-Responsible for understanding modpack formats and client-only filtering.
-
-- `modrinth.rs`
-  Parses `.mrpack` archives by reading `modrinth.index.json`.
-- `curseforge.rs`
-  Parses CurseForge `.zip` packs by reading `manifest.json`.
-- `filter.rs`
-  Manages the cached keyword list used for client-only matching in the CurseForge flow.
-
-The parser layer returns normalized data so downstream code does not need to care which pack format was used.
-
-### `src/ops/`
-
-Responsible for the execution pipeline after parsing.
-
-- `downloader.rs`
-  Downloads mods, applies retries, verifies hashes when available, and skips resource packs.
-- `installer.rs`
-  Installs Fabric, Quilt, Forge, or NeoForge server runtime artifacts.
-- `generator.rs`
-  Extracts `overrides/`, writes `eula.txt`, and creates startup scripts.
-- `utils.rs`
-  Holds small operational helpers such as making scripts executable on Unix.
-
-### `src/models/`
-
-Shared enums and structs, plus jar metadata extraction helpers used when a downloaded file needs a better final name.
-
-### `src/ui/`
-
-Small console formatting helpers for consistent terminal output.
-
-### `src/utils.rs`
-
-Filename sanitization used before writing downloaded files to disk.
-
-## Execution Flow
-
-## 1. CLI Validation
-
-The CLI only accepts `.mrpack` and `.zip` input files.
-Memory strings must be numeric values ending in `M` or `G`.
-Parallel download count must be at least `1`.
-
-## 2. Cache Handling
-
-The client-only keyword cache is refreshed only when needed:
-
-- `--update-list`
-- CurseForge parsing with `--filter-client`
-
-This avoids forcing network access for flows that do not use the cache.
-
-## 3. Parsing
-
-The parser layer produces a unified pair:
-
-- `ServerContext`
-- `Vec<ModInfo>`
-
-Modrinth parsing is mostly manifest-driven.
-CurseForge parsing is manifest-driven, but may also perform best-effort metadata lookups to resolve real file names for better filtering and naming.
-
-## 4. Downloading
-
-The downloader creates `mods/`, builds a shared `reqwest::Client`, and processes downloads concurrently.
-For each mod it:
-
-- resolves the best target filename it can find
-- skips files already present when hashes match
-- streams the response to disk
-- verifies SHA-1 or SHA-512 when the pack provides a hash
-- skips `.zip` artifacts that resolve to resource packs
-
-If any downloads fail, the command exits with an aggregate failure count.
-
-## 5. Loader Installation
-
-Loader installation splits into two branches:
-
-- Fabric and Quilt:
-  download a server jar directly.
-- Forge and NeoForge:
-  download an installer jar, optionally verify its hash, write an install script, and run the installer automatically.
-
-Installer hash verification supports SHA-1, SHA-256, and SHA-512.
-
-## 6. Output Generation
-
-The generator:
-
-- extracts files under `overrides/`
-- writes `eula.txt`
-- writes `start.bat` and `start.sh`, or reuses existing Forge-style `run.*` scripts when present
-
-For Forge and NeoForge, memory settings are appended to `user_jvm_args.txt` when needed.
-
-## Design Notes
-
-The codebase uses a normalized pipeline:
-
-- format-specific work stays in `parsers/`
-- network and file execution stay in `ops/`
-- shared value types stay in `models/`
-
-That keeps the main flow simple and makes adding new pack formats or loader behaviors easier without rewriting the whole command.
+No account/API credentials are written to an instance lock, and game and installer subprocesses do not inherit `CURSEFORGE_API_KEY`.
