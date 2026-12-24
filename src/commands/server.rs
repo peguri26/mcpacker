@@ -612,11 +612,9 @@ fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod archive_tests {
     use super::*;
-
-    #[cfg(unix)]
     #[test]
     fn server_export_refuses_external_symlinks_without_touching_output() {
         use std::os::unix::fs::symlink;

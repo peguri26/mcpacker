@@ -6,7 +6,7 @@ Minecraft from the command line: manage local instances with `mcv`, and dedicate
 
 ## Installation
 
-Install Rust with [rustup](https://rustup.rs/) and run from this source checkout:
+Supported platforms are macOS and Linux. Install Rust with [rustup](https://rustup.rs/) and run from this source checkout:
 
 ```sh
 cargo install --locked --path .

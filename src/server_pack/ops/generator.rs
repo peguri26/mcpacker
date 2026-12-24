@@ -30,6 +30,7 @@ pub async fn generate_server_files(
             b"eula=false\n"
         })
         .await?;
+    eula_file.flush().await?;
 
     print_step("Generating start scripts");
     let mut launch = ServerLaunch::installed(context, server_jar, java_path, memory);
@@ -113,6 +114,7 @@ async fn generate_start_scripts(launch: &ServerLaunch, output_dir: &Path) -> Res
             let memory_arg = format!("\n# mcvx memory setting\n-Xmx{}\n", launch.memory);
             let mut args_file = OpenOptions::new().append(true).open(&args_path).await?;
             args_file.write_all(memory_arg.as_bytes()).await?;
+            args_file.flush().await?;
         }
     }
 
@@ -144,6 +146,7 @@ async fn generate_start_scripts(launch: &ServerLaunch, output_dir: &Path) -> Res
     let bat_path = safe_destination(output_dir, Path::new("start.bat"))?;
     let mut bat_file = File::create(bat_path).await?;
     bat_file.write_all(bat_content.as_bytes()).await?;
+    bat_file.flush().await?;
 
     let sh_content = format!(
         "#!/bin/sh\nunset CURSEFORGE_API_KEY\ncd \"$(dirname \"$0\")\"\nexec {} {}\n",
@@ -153,6 +156,7 @@ async fn generate_start_scripts(launch: &ServerLaunch, output_dir: &Path) -> Res
     let sh_path = safe_destination(output_dir, Path::new("start.sh"))?;
     let mut sh_file = File::create(&sh_path).await?;
     sh_file.write_all(sh_content.as_bytes()).await?;
+    sh_file.flush().await?;
     crate::server_pack::ops::utils::make_executable(&sh_path)?;
 
     Ok(if cfg!(windows) {
@@ -177,10 +181,17 @@ mod tests {
             override_dirs: vec![],
         };
         std::fs::write(dir.path().join("user_jvm_args.txt"), "# -Xmx4G\n").unwrap();
-        let launch = super::ServerLaunch::installed(&context, "run.sh", "/some path/java", "768M");
-        let name = super::generate_start_scripts(&launch, dir.path())
-            .await
-            .unwrap();
+        let (name, _) = super::generate_server_files(
+            &context,
+            dir.path(),
+            "768M",
+            "run.sh",
+            "/some path/java",
+            false,
+            false,
+        )
+        .await
+        .unwrap();
         assert_eq!(
             name,
             if cfg!(windows) {
@@ -191,12 +202,21 @@ mod tests {
         );
         let sh = std::fs::read_to_string(dir.path().join("start.sh")).unwrap();
         let bat = std::fs::read_to_string(dir.path().join("start.bat")).unwrap();
-        assert!(sh.contains("exec '/some path/java' @user_jvm_args.txt '@libraries/net/minecraftforge/forge/1.20.1-47.3.0/unix_args.txt' nogui"));
-        assert!(bat.contains("\"/some path/java\" @user_jvm_args.txt \"@libraries/net/minecraftforge/forge/1.20.1-47.3.0/win_args.txt\" nogui"));
-        assert!(
-            std::fs::read_to_string(dir.path().join("user_jvm_args.txt"))
-                .unwrap()
-                .contains("\n-Xmx768M\n")
+        assert_eq!(
+            sh,
+            "#!/bin/sh\nunset CURSEFORGE_API_KEY\ncd \"$(dirname \"$0\")\"\nexec '/some path/java' @user_jvm_args.txt '@libraries/net/minecraftforge/forge/1.20.1-47.3.0/unix_args.txt' nogui\n"
+        );
+        assert_eq!(
+            bat,
+            "@echo off\nsetlocal DisableDelayedExpansion\nset CURSEFORGE_API_KEY=\ncd /d \"%~dp0\"\n\"/some path/java\" @user_jvm_args.txt \"@libraries/net/minecraftforge/forge/1.20.1-47.3.0/win_args.txt\" nogui\npause\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("user_jvm_args.txt")).unwrap(),
+            "# -Xmx4G\n\n# mcvx memory setting\n-Xmx768M\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("eula.txt")).unwrap(),
+            "eula=false\n"
         );
     }
 

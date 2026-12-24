@@ -6,7 +6,7 @@ Minecraft 命令行管理工具：`mcv` 管理本地游戏实例，`mcvx` 管理
 
 ## 安装
 
-使用 [rustup](https://rustup.rs/) 安装 Rust，在本仓库目录执行：
+支持 macOS 和 Linux。使用 [rustup](https://rustup.rs/) 安装 Rust，在本仓库目录执行：
 
 ```sh
 cargo install --locked --path .
